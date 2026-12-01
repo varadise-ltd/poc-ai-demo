@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { fetchTenantAsset, getCraneJobs, getCraneLive, getFaceLive, getGateLive, getPickupBayLive, getPortOverview, getRoi, isNormalizedRoiPoints, probeStream, snapshotUrl, streamUrl } from '../api'
+import { fetchTenantAsset, getCraneJobs, getCraneLive, getFaceLive, getGateLive, getPickupBayLive, getPortOverview, getRoi, isNormalizedRoiPoints, listOrganizations, probeStream, snapshotUrl, streamUrl } from '../api'
 import type { CraneJob, CraneLiveInfo, FaceLiveInfo, GateLiveInfo, PickupBayLiveInfo, PortOverview, RoiPolygon } from '../api'
 import type { Camera, EventItem, Script } from '../types'
 import { formatDisplayConfidence } from '../confidence'
@@ -49,6 +49,23 @@ const selectionBusy = computed(() => selectionLoading.value)
 const selectionError = computed(() =>
   store.cameraError || store.scriptError || store.cameraAIError,
 )
+// 当前组织的展示名：与 Camera setting / AI model setting 用同一数据源
+// （listOrganizations() → GET /api/orgs 引導端點，從本地 organizations 表拿
+// org_name，如 React Ltd），保证 AI Cam Live 的 Organization 展示与其它页面完全一致，
+// 不依赖 TopBar 异步链的时序。
+const liveOrgName = ref('')
+
+async function loadLiveOrgName(): Promise<void> {
+  try {
+    const orgs = await listOrganizations()
+    const match = orgs.find((org) => org.org_id === store.activeOrgId)
+    liveOrgName.value = match?.org_name || store.activeOrgName || ''
+  } catch {
+    liveOrgName.value = store.activeOrgName || ''
+  }
+}
+
+watch(() => store.activeOrgId, () => void loadLiveOrgName())
 // null = 未筛选（展示完整摄像机列表）；否则为后端按组织筛选的结果
 const filteredCameras = ref<Camera[] | null>(null)
 // 同一组织筛选也作用于检测脚本下拉（后端 GET /api/scripts?organization=）
@@ -754,6 +771,7 @@ onMounted(async () => {
   // Poll from mount: an already-running worker must show its preview and live
   // statistics immediately, and a worker started elsewhere must be picked up.
   startPolling()
+  void loadLiveOrgName()
 })
 
 onBeforeUnmount(() => {
@@ -780,7 +798,7 @@ onBeforeUnmount(() => {
     <div class="toolbar live-toolbar">
       <div class="field">
         <label for="live-organization">1 · Organization</label>
-        <input id="live-organization" :value="store.activeOrgName || 'Loading…'" readonly />
+        <input id="live-organization" :value="liveOrgName || store.activeOrgName || 'Loading…'" readonly />
       </div>
       <div class="field">
         <label for="live-camera">2 · Select camera</label>
