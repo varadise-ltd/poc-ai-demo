@@ -1,23 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { backendLabel, ensureTenantContextSynced, getBackendMode, getDefaultProjectName, orgFallbackName, getInferenceDevice, getOrganization, getProject, type BackendMode } from '../api'
+import { onMounted } from 'vue'
+import { ensureTenantContextSynced, getDefaultProjectName, orgFallbackName, getOrganization, getProject, listOrganizations } from '../api'
 import { setActiveOrgId, store } from '../store'
 import { auth, logout } from '../auth'
-
-const backendMode = ref<BackendMode>(getBackendMode())
-const backendStatus = ref(backendLabel())
-const inferenceDevice = ref('')
-
-async function refreshInferenceDevice(): Promise<void> {
-  try {
-    const info = await getInferenceDevice()
-    inferenceDevice.value = info.mode === 'gpu'
-      ? `GPU · ${info.device}`
-      : `CPU · requested ${info.requested_device}`
-  } catch {
-    inferenceDevice.value = 'Unknown'
-  }
-}
 
 // 展示层铁律：orgname 只展示明文 name，绝不显示 UUID。后端在 profile-service
 // 未就绪时会用 org_id（UUID）兜底当 name；这里把 UUID 识别出来并回退到默认名。
@@ -67,6 +52,20 @@ async function loadTenantContext(): Promise<void> {
       store.activeProjectName = store.activeProjectName || defaultProjectName
     }
   }
+  // 成员校验失败（403 NOT_MEMBER）时，sync-context / getOrganization 都会被挡下，
+  // 拿不到 org_name；但 GET /api/orgs（引导端点）不做成员校验，会从本地
+  // organizations 表返回 org_name（如 React Ltd）。用它兜底，保证 AI Cam Live
+  // 与 Camera Setting 的 Organization 显示一致（都显示明文名，而非 'Cosmos Org'）。
+  if (!store.activeOrgName || store.activeOrgName === defaultOrgName) {
+    try {
+      const orgs = await listOrganizations()
+      const match = orgs.find((org) => org.org_id === store.activeOrgId)
+      const orgName = displayName(match?.org_name, defaultOrgName)
+      if (orgName !== defaultOrgName) store.activeOrgName = orgName
+    } catch {
+      // 保持默认名。
+    }
+  }
   // 最终兜底：无论如何，展示层绝不出现 UUID。
   store.activeOrgName = displayName(store.activeOrgName, defaultOrgName)
   store.activeProjectName = displayName(store.activeProjectName, defaultProjectName)
@@ -89,7 +88,6 @@ function toggleFullscreen(): void {
 }
 
 onMounted(() => {
-  refreshInferenceDevice()
   loadTenantContext()
 })
 </script>
@@ -104,12 +102,6 @@ onMounted(() => {
       </div>
     </div>
     <div class="top-actions">
-      <label class="org-selector backend-selector" title="Controlled by VITE_BACKEND_TARGET in the frontend service environment">
-        <span>Backend</span>
-        <strong>{{ backendMode === 'local' ? 'Local GPU' : 'Cloud CPU' }}</strong>
-        <small>{{ backendStatus }}</small>
-      </label>
-      <span class="language-chip" :title="'Inference device: ' + inferenceDevice">{{ inferenceDevice || 'Device…' }}</span>
       <span class="status"><span class="dot"></span> All systems operational</span>
       <span class="language-chip">EN</span>
       <button class="top-btn" @click="toggleFullscreen">Fullscreen</button>
