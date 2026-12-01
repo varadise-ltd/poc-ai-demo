@@ -97,7 +97,6 @@ onMounted(() => {
     <div class="brand">
       <img class="brand-logo" src="/cosmos-logo.svg" alt="Cosmos" />
       <div>
-        COSMOS
         <small>AI CAM POC CENTER</small>
       </div>
     </div>

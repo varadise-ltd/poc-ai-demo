@@ -103,14 +103,17 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 let cosmosAnchor: string | null = (() => {
   if (typeof window === 'undefined') return null
   try {
-    if (URL_ORG_ID && UUID_RE.test(URL_ORG_ID)) {
+    // 锚点既可能是 Cosmos UUID，也可能是组织显示名（如 LHS）——后端会经本地
+    // organizations 名称索引规范化为 UUID。这里不再只认 UUID，避免 Cosmos 把
+    // 组织名当 orgId 传入时锚点被丢弃、回退到默认 Varadise。
+    if (URL_ORG_ID && isValidTenantKey(URL_ORG_ID)) {
       window.sessionStorage.setItem(ANCHOR_STORAGE_KEY, URL_ORG_ID)
       return URL_ORG_ID
     }
     const stored = window.sessionStorage.getItem(ANCHOR_STORAGE_KEY)?.trim() || ''
-    return UUID_RE.test(stored) ? stored : null
+    return isValidTenantKey(stored) ? stored : null
   } catch {
-    return URL_ORG_ID && UUID_RE.test(URL_ORG_ID) ? URL_ORG_ID : null
+    return URL_ORG_ID && isValidTenantKey(URL_ORG_ID) ? URL_ORG_ID : null
   }
 })()
 
@@ -118,7 +121,7 @@ export function getCosmosAnchor(): string | null { return cosmosAnchor }
 
 /** 测试用：设置 / 清除锚点。 */
 export function _setCosmosAnchorForTest(anchor: string | null): void {
-  cosmosAnchor = anchor && UUID_RE.test(anchor) ? anchor : null
+  cosmosAnchor = anchor && isValidTenantKey(anchor) ? anchor : null
 }
 
 /** 后端答复的组织访问状态（方案 v1.3 §4）；null = 尚未获取 / 旧版后端。 */
