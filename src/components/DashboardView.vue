@@ -205,6 +205,24 @@ async function loadDashboard(resetPage = true): Promise<void> {
   }
 }
 
+// 把「为什麽失败」直接说清楚：502/504 来自 nginx 反代（后台上游主机名解析不了），
+// 401/403 是登录态，404 才是后端没加载 Dashboard 路由。合在一起写会把排查方向
+// 引到错的地方（本地 Tailscale 的 search 网域把 BACKEND_HOST 补坏时，全部 /api
+// 都是 502，而不是 404）。
+const errorHint = computed(() => {
+  const message = error.value
+  if (/\b(502|504)\b|bad gateway|gateway time-?out/i.test(message)) {
+    return 'The reverse proxy cannot reach the API service (gateway error). Check the nginx upstream: BACKEND_HOST must resolve from the frontend container, and nginx does not expand resolv.conf search domains.'
+  }
+  if (/\b(401|403)\b|unauthori[sz]ed|forbidden|token/i.test(message)) {
+    return 'Your session is not authorised; sign in again and retry.'
+  }
+  if (/\b404\b|not found/i.test(message)) {
+    return 'A 404 may mean the running backend has not loaded the Dashboard routes.'
+  }
+  return 'Check the configured API service.'
+})
+
 function resetFilters(): void {
   requestId++
   loading.value = false
@@ -900,7 +918,7 @@ const craneCycleEvents = computed(() => (craneCycleMatch.value ? craneSessionEve
           Set your filters and click Search to view results.
         </div>
 
-        <p v-if="error" class="form-error dashboard-api-error" role="alert">Dashboard data is unavailable ({{ error }}). Check the configured API service; a 404 may mean the running backend has not loaded the Dashboard routes.</p>
+        <p v-if="error" class="form-error dashboard-api-error" role="alert">Dashboard data is unavailable ({{ error }}). {{ errorHint }}</p>
         <div v-else-if="loading" class="detail-empty">Loading dashboard records…</div>
         <template v-else-if="result">
           <div
