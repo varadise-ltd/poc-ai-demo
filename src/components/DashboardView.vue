@@ -14,6 +14,7 @@ const defaultDashboards: DashboardDefinition[] = [
   { id: 'object', title: 'Human detection', subtitle: 'Human detections grouped by zone' },
   { id: 'segregation', title: 'Pedestrian / Vehicle', subtitle: 'Segregation' },
   { id: 'smoking', title: 'Smoking Detection', subtitle: 'Confirmed smoking incidents' },
+  { id: 'fall', title: 'Fall Detection', subtitle: 'Pose-based fall alerts' },
 ]
 
 const dashboards = ref<DashboardDefinition[]>(defaultDashboards)
@@ -72,6 +73,7 @@ const descriptions: Record<string, string> = {
   object: 'Humans detected by the Human detection AI model, grouped by zone with per-detection detail.',
   segregation: 'People and vehicles detected by the Pedestrian / Vehicle Segregation AI model, with per-detection counts.',
   smoking: 'Confirmed smoking incidents with per-event cigarette counts and evidence snapshots.',
+  fall: 'Pose-based fall alerts with per-person state, affected cameras and evidence snapshots.',
 }
 let requestId = 0
 const people = computed(() => {
@@ -1034,7 +1036,7 @@ const craneCycleEvents = computed(() => (craneCycleMatch.value ? craneSessionEve
                 <strong>{{ record.person_name || record.message }}</strong>
                 <span>{{ record.camera_id || 'External source' }} · {{ record.zone || record.gate_id || record.category }}</span>
               </div>
-              <span class="dash-tag" :class="record.status === 'unknown' || record.status === 'Smoking' || record.violations.length ? 'nomatch' : 'match'">{{ statusLabel(record) }}</span>
+              <span class="dash-tag" :class="record.status === 'unknown' || record.status === 'Smoking' || record.category === 'fall' || record.violations.length ? 'nomatch' : 'match'">{{ statusLabel(record) }}</span>
               <strong class="dashboard-confidence">{{ displayConfidence(record.confidence) }}</strong>
             </div>
             <div v-if="!visibleRecords.length" class="detail-empty">No records for the selected filters.</div>
