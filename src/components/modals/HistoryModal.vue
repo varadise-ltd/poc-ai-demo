@@ -63,6 +63,9 @@ async function fetchPage(): Promise<void> {
 function search(): void {
   page.value = 1
   searched.value = true
+  console.log(
+    `[history] search triggered — org="${store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}" scriptId="${store.selectedScriptId}" cameraId="${cam.value}" start="${start.value}" end="${end.value}"`,
+  )
   void fetchPage()
 }
 

@@ -177,6 +177,9 @@ function currentRange(): { start: string; end: string } {
 
 async function loadDashboard(resetPage = true): Promise<void> {
   if (resetPage) page.value = 1
+  console.log(
+    `[dashboard] query history records — org="${orgName.value || store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}" dashboard="${selectedId.value}"`,
+  )
   const id = ++requestId
   loading.value = true
   error.value = ''
@@ -519,6 +522,9 @@ function craneRange(): { start: string; end: string } {
 
 async function loadCraneDashboard(): Promise<void> {
   craneError.value = ''
+  console.log(
+    `[dashboard:crane] query history records — org="${orgName.value || store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}"`,
+  )
   if (customRangeError.value) {
     craneError.value = customRangeError.value
     return

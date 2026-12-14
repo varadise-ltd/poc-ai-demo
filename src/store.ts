@@ -464,6 +464,10 @@ export async function loadDetectionEvents(): Promise<void> {
     // 最新 100 条（smoking + idle 高频事件会淹没岸桥的 pick_up/landing/job_done）。
     const alerts = await api.listAlerts(store.selectedScriptId || undefined)
     store.detectionEvents = alerts.map(alertToEvent)
+    console.log(
+      `[detections] fetched ${alerts.length} durable record(s) from DB for script "${store.selectedScriptId || 'all'}" — org="${store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}" (History → /api/alerts)`,
+      alerts.map((a) => a.event_id),
+    )
   } catch {
     // 忽略轮询错误，保留旧数据
   }
@@ -491,6 +495,18 @@ export async function loadHistoryEvents(filters: {
       ...alertToEvent(alert),
       date: formatEventDate(alert.timestamp),
     }))
+    console.log(
+      `[history] queried ${alerts.length} durable detection record(s) from DB`,
+      {
+        orgName: store.activeOrgName || store.activeOrgId,
+        orgId: store.activeOrgId,
+        scriptId: filters.scriptId,
+        cameraId: filters.cameraId,
+        start: filters.start,
+        end: filters.end,
+        eventIds: alerts.map((a) => a.event_id),
+      },
+    )
   } catch {
     // Backend unreachable: keep the rows already displayed.
   }

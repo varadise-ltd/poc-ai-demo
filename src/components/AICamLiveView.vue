@@ -313,6 +313,14 @@ async function loadPreviewHistory(): Promise<void> {
   })
 }
 
+/** 點擊 History 按鈕：記錄 org（name + id）供前後端日誌對照。 */
+function openHistory(): void {
+  console.log(
+    `[history] opened from AI Cam Live — org="${store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}" scriptId="${store.selectedScriptId}" camera="${monitorCamera.value}"`,
+  )
+  store.showHistory = true
+}
+
 /**
  * 轮询只保留两类必要请求：
  * 1. 永远需要：探测 run 状态（worker 可能在别处被启动/停止，Preview 按钮要跟上）。
@@ -955,7 +963,7 @@ onBeforeUnmount(() => {
                 <option v-for="c in monitorCameras" :key="c" :value="c">{{ c }}</option>
               </select>
             </label>
-            <button class="btn" @click="store.showHistory = true">History</button>
+            <button class="btn" @click="openHistory">History</button>
           </div>
         </div>
 
