@@ -5,9 +5,14 @@ import AICamLiveView from './components/AICamLiveView.vue'
 import ConfigurationView from './components/ConfigurationView.vue'
 import DashboardView from './components/DashboardView.vue'
 import LoginView from './components/LoginView.vue'
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { auth, login, logout } from './auth'
-import { store } from './store'
+import { clearScriptCatalog, loadScripts, store } from './store'
+
+watch([() => auth.authenticated, () => auth.user?.sub], ([authenticated]) => {
+  clearScriptCatalog()
+  if (authenticated) void loadScripts()
+})
 
 const accessMessage = computed(() => {
   switch (store.orgAccessError) {
@@ -112,7 +117,7 @@ function reload(): void {
     <TabNav />
     <main class="app-main">
       <AICamLiveView v-show="store.activeTab === 'demo'" />
-      <DashboardView v-show="store.activeTab === 'dashboard'" />
+      <DashboardView v-if="store.activeTab === 'dashboard'" :key="JSON.stringify([store.activeOrgId, store.projectId])" />
       <ConfigurationView v-show="store.activeTab === 'config'" />
    
     </main>

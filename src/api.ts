@@ -700,9 +700,6 @@ export async function listDashboards(): Promise<DashboardListResult> {
   return handle<DashboardListResult>(res)
 }
 
-// Dashboard analytics (see /api/dashboard on the backend). The dashboard *list* is
-// frontend-owned (DashboardView.vue) so the sidebar renders even when the API is down;
-// only the per-dashboard query is fetched here.
 export async function queryDashboard(
   dashboardId: string,
   filters: {
@@ -733,45 +730,29 @@ export async function queryDashboard(
   return handle<DashboardQueryResult>(await request(`${BASE_URL}/api/dashboard/${encodeURIComponent(dashboardId)}/query${qs ? `?${qs}` : ''}`))
 }
 
-export interface CraneDashboardSession {
-  id: string
-  truck_camera: string | null
-  crane_camera: string | null
-  entry: string | null
-  exit: string | null
-  loading_start: string | null
-  loading_end: string | null
-  dwell_seconds: number | null
-  cycle_seconds: number | null
-  job_type: string | null
-}
-
-export interface CraneDashboardResult {
-  stats: { label: string; value: number; tone?: string }[]
-  stats_meta?: { valid_dwell_count: number; dwell_min_seconds: number; dwell_max_seconds: number }
+export interface PortReport {
   total: number
-  dwell_distribution?: { counts: number[]; maxBin: number }
-  trend?: CraneDashboardSession[]
-  cameras?: string[]
-  records: CraneDashboardSession[]
-  sessions: CraneDashboardSession[]
+  average_seconds: number | null
+  trucks_per_day: number | null
+  records: {
+    id: string
+    time: string
+    camera: string
+    kind: string
+    seconds: number | null
+    status: 'OK' | 'Watch' | 'Idle'
+  }[]
 }
 
-export async function queryCraneDashboard(filters: {
-  start?: string
-  end?: string
-  cameraId?: string
-  projectId?: string
-  dwellBin?: number | null
-} = {}): Promise<CraneDashboardResult> {
-  const query = new URLSearchParams()
-  if (filters.start) query.set('start', filters.start)
-  if (filters.end) query.set('end', filters.end)
-  if (filters.cameraId && filters.cameraId !== 'all') query.set('camera_id', filters.cameraId)
-  if (filters.projectId) query.set('project_id', filters.projectId)
-  if (filters.dwellBin != null) query.set('dwell_bin', String(filters.dwellBin))
-  const qs = query.toString()
-  return handle<CraneDashboardResult>(await request(`${BASE_URL}/api/dashboard/crane/query${qs ? `?${qs}` : ''}`))
+export async function queryPortDashboard(
+  dashboard: 'crane' | 'truck', filters: { start: string; end: string; cameraId: string },
+  limit: number, offset: number,
+): Promise<PortReport> {
+  const params = new URLSearchParams({
+    start: filters.start, end: filters.end, limit: String(limit), offset: String(offset),
+  })
+  if (filters.cameraId) params.set('camera_id', filters.cameraId)
+  return handle<PortReport>(await request(`${BASE_URL}/api/dashboard/${dashboard}/query?${params}`))
 }
 
 interface FaceRecord {
@@ -1133,6 +1114,8 @@ interface ScriptRecord {
   org_id?: string | null
   scenario?: string | null
   params?: Record<string, ScriptParamRecord>
+  available_orgs?: Script['availableOrgs']
+  allowed_org_ids?: string[]
   kpis?: string[][]
   custom?: boolean
   deleted?: boolean
@@ -1166,6 +1149,8 @@ function toScript(r: ScriptRecord): Script {
     description: r.description ?? undefined,
     organization: r.organization ?? undefined,
     orgId: r.org_id ?? r.organization ?? undefined,
+    availableOrgs: r.available_orgs ?? [],
+    allowedOrgIds: r.allowed_org_ids,
     scenario: r.scenario ?? undefined,
     custom: r.custom ?? false,
     deleted: r.deleted ?? false,
@@ -1227,6 +1212,20 @@ export async function listBaseModels(): Promise<Script[]> {
   const res = await request(`${BASE_URL}/api/scripts/base-models`)
   const data = await handle<ScriptRecord[]>(res)
   return data.map(toScript)
+}
+
+export async function canManageModels(): Promise<boolean> {
+  const response = await request(`${BASE_URL}/api/scripts/management-permissions`, { cache: 'no-store' })
+  return (await handle<{ can_manage_models: boolean }>(response)).can_manage_models === true
+}
+
+export async function setModelOrganizations(id: string, orgIds: string[], resetBuiltin: boolean): Promise<void> {
+  const response = await request(`${BASE_URL}/api/scripts/${encodeURIComponent(id)}/organizations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ org_ids: orgIds, reset_builtin: resetBuiltin }),
+  })
+  await handle(response)
 }
 
 export async function updateScriptMeta(

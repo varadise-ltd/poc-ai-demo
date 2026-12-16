@@ -15,6 +15,8 @@ export interface ScriptParam {
 
 export interface Script {
   id: string
+  availableOrgs?: { org_id: string; org_name: string }[]
+  allowedOrgIds?: string[]
   name: string
   meta: string
   loaded: boolean

@@ -2,13 +2,17 @@
 import { computed, ref, watch } from 'vue'
 import {
   createScriptRecord,
+  loadScripts,
   store,
   updateScriptMetaRecord,
 } from '../../store'
-import { getOrganization, listBaseModels, listCameras, listOrganizations, type OrganizationRecord } from '../../api'
+import { getOrganization, listBaseModels, listCameras, listOrganizations, setModelOrganizations, type OrganizationRecord } from '../../api'
 import type { Camera, Script } from '../../types'
 
 const isAddMode = computed(() => store.scriptDetailMode === 'add')
+const emit = defineEmits<{ 'organizations-changed': [] }>()
+const saving = ref(false)
+const useDefaultAccess = ref(false)
 
 const script = computed(() => store.scripts.find((s) => s.id === store.currentScriptDetailId))
 
@@ -22,6 +26,12 @@ const scenario = ref('')
 // ADD 模式：一个 AI model 可同时归属多个组织（多选），并可指派到一台摄像机。
 const organizations = ref<OrganizationRecord[]>([])
 const selectedOrgIds = ref<string[]>([])
+const orgsChanged = computed(() => {
+  const original = script.value?.allowedOrgIds
+  if (isAddMode.value || !original) return false
+  if (useDefaultAccess.value) return original.length > 0
+  return original.length !== selectedOrgIds.value.length || original.some(id => !selectedOrgIds.value.includes(id))
+})
 const cameras = ref<Camera[]>([])
 const camerasLoading = ref(false)
 const selectedCamera = ref('')
@@ -82,12 +92,15 @@ function toggleOrg(orgId: string): void {
   if (idx >= 0) selectedOrgIds.value.splice(idx, 1)
   else selectedOrgIds.value.push(orgId)
   selectedCamera.value = ''
-  void loadCamerasForSelectedOrgs()
+  if (isAddMode.value) void loadCamerasForSelectedOrgs()
 }
 
 watch(
   () => [store.showScriptDetail, script.value?.id],
   () => {
+    if (!store.showScriptDetail) return
+    orgDropdownOpen.value = false
+    useDefaultAccess.value = false
     organizationName.value = ''
     if (store.activeOrgId) {
       getOrganization(store.activeOrgId).then((org) => { organizationName.value = org.org_name }).catch(() => {})
@@ -98,6 +111,10 @@ watch(
       selectedCamera.value = ''
       void loadOrganizations().then(loadCamerasForSelectedOrgs)
       void loadBaseScripts()
+    } else if (script.value) {
+      selectedOrgIds.value = [...(script.value.allowedOrgIds ?? [])]
+      useDefaultAccess.value = !script.value.custom && selectedOrgIds.value.length === 0
+      void loadOrganizations()
     }
   },
   { immediate: true },
@@ -169,11 +186,13 @@ function formatParamValue(value: number | boolean, type?: string): string {
   return String(value)
 }
 
-function saveScript(): void {
+async function saveScript(): Promise<void> {
+  if (saving.value || (!useDefaultAccess.value && !selectedOrgIds.value.length)) return
   if (isAddMode.value) {
     const name = store.newScriptName.trim()
     if (!name || !baseScriptId.value) return
-    createScriptRecord({
+    saving.value = true
+    await createScriptRecord({
       name,
       baseScriptId: baseScriptId.value,
       description: store.newScriptDescription,
@@ -187,14 +206,34 @@ function saveScript(): void {
         store.showScriptDetail = false
       })
       .catch((err) => alert(err instanceof Error ? err.message : String(err)))
+      .finally(() => { saving.value = false })
     return
   }
-  if (script.value?.id) {
-    updateScriptMetaRecord(script.value.id, {
-      scenario: scenario.value.trim(),
-    }).catch((err) => alert(err instanceof Error ? err.message : String(err)))
+  const model = script.value
+  if (!model) return
+  const changeAccess = orgsChanged.value
+  const reset = useDefaultAccess.value
+  const targets = reset ? [] : [...selectedOrgIds.value]
+  const nextScenario = scenario.value.trim()
+  if (changeAccess && reset && !window.confirm('Restore default access for all eligible organizations?')) return
+  if (changeAccess && !reset && !targets.includes(store.activeOrgId) &&
+      !window.confirm('Remove this model from the current organization?')) return
+  saving.value = true
+  try {
+    if (nextScenario !== (model.scenario ?? '')) {
+      await updateScriptMetaRecord(model.id, { scenario: nextScenario })
+    }
+    if (changeAccess) {
+      await setModelOrganizations(model.id, targets, reset)
+      emit('organizations-changed')
+      await loadScripts()
+    }
+    store.showScriptDetail = false
+  } catch (error) {
+    alert(error instanceof Error ? error.message : String(error))
+  } finally {
+    saving.value = false
   }
-  store.showScriptDetail = false
 }
 </script>
 
@@ -231,9 +270,13 @@ function saveScript(): void {
                 Detector type, model, classes and detection parameters are inherited from this built-in AI model.
               </span>
             </div>
-            <div v-if="isAddMode" class="field full">
-              <label>Organizations (multi-select, one model → many orgs)</label>
-              <div class="org-multi-dropdown" :class="{ open: orgDropdownOpen }">
+            <div v-if="isAddMode || script?.allowedOrgIds" class="field full">
+              <label>Allowed organizations</label>
+              <label v-if="!isAddMode && !script?.custom" class="org-multi-option">
+                <input v-model="useDefaultAccess" type="checkbox" :disabled="saving" />
+                Default access (all eligible organizations)
+              </label>
+              <div v-if="!useDefaultAccess" class="org-multi-dropdown" :class="{ open: orgDropdownOpen }">
                 <button
                   type="button"
                   class="org-dropdown-trigger"
@@ -255,9 +298,8 @@ function saveScript(): void {
                   <span v-if="!organizations.length" class="subtitle">No organizations available</span>
                 </div>
               </div>
-              <span class="subtitle">An AI model may belong to multiple organizations; each camera belongs to exactly one.</span>
             </div>
-            <div v-else class="field">
+            <div v-if="!isAddMode" class="field">
               <label>Organization (owner tenant)</label>
               <input :value="organizationName || ''" readonly />
             </div>
@@ -333,7 +375,7 @@ function saveScript(): void {
 
         <div class="actions" style="justify-content: flex-end; margin-top: 22px">
           <button class="btn" @click="store.showScriptDetail = false">Cancel</button>
-          <button class="btn primary" :disabled="!canSave" @click="saveScript">Save</button>
+          <button class="btn primary" :disabled="saving || !canSave || (!useDefaultAccess && !selectedOrgIds.length)" @click="saveScript">Save</button>
         </div>
       </div>
     </div>

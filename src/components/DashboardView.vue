@@ -1,27 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { assetUrl, listCameras, listDashboards, listFaces, queryCraneDashboard, queryDashboard } from '../api'
-import type { CraneDashboardSession } from '../api'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { assetUrl, listCameras, listDashboards, listFaces, queryDashboard } from '../api'
 import type { Camera, DashboardDefinition, DashboardQueryResult, FaceData } from '../types'
 import { formatDisplayConfidence } from '../confidence'
 import { store } from '../store'
+import PortMonitoring from './PortMonitoring.vue'
 
-const defaultDashboards: DashboardDefinition[] = [
-  { id: 'crane', title: 'Crane Loading', subtitle: 'Crane + Truck monitoring' },
-  { id: 'face', title: 'Face Recognition New', subtitle: 'Face Recognition New' },
-  { id: 'inout', title: 'In / Out', subtitle: 'People Counting' },
-  { id: 'ppe', title: 'PPE detection', subtitle: 'PPE detection' },
-  { id: 'object', title: 'Human detection', subtitle: 'Human detections grouped by zone' },
-  { id: 'segregation', title: 'Pedestrian / Vehicle', subtitle: 'Segregation' },
-  { id: 'smoking', title: 'Smoking Detection', subtitle: 'Confirmed smoking incidents' },
-  { id: 'fall', title: 'Fall Detection', subtitle: 'Pose-based fall alerts' },
-]
-
-const dashboards = ref<DashboardDefinition[]>(defaultDashboards)
+const dashboards = ref<DashboardDefinition[]>([])
+const catalogLoading = ref(true)
+const catalogError = ref(false)
 const orgName = ref('')
 const cameras = ref<Camera[]>([])
 const faceLibrary = ref<FaceData[]>([])
-const selectedId = ref('face')
+const selectedId = ref('')
 const result = ref<DashboardQueryResult | null>(null)
 const loading = ref(false)
 const error = ref('')
@@ -65,8 +56,8 @@ const customRangeError = computed(() => {
 })
 
 const selectedDashboard = computed(() => dashboards.value.find((item) => item.id === selectedId.value))
+const portPage = computed(() => selectedId.value === 'crane' || selectedId.value === 'truck' ? selectedId.value : null)
 const descriptions: Record<string, string> = {
-  crane: 'Truck dwell and crane loading cycles from two complementary camera views.',
   face: 'Who was recognized from the face library, unknown visitors, and per-person records.',
   inout: 'People crossing configured count lines (add-line + direction), per line.',
   ppe: 'People not meeting PPE requirements, with per-violation detail.',
@@ -256,10 +247,10 @@ async function changePageSize(value: string): Promise<void> {
   if (result.value) await loadDashboard()
 }
 
-async function selectDashboard(id: string): Promise<void> {
+function selectDashboard(id: string): void {
   selectedId.value = id
   resetFilters()
-  if (id === 'crane' && !craneLoaded.value) await loadCraneDashboard()
+  closeViewer()
 }
 
 function formatTime(value: string): string {
@@ -281,350 +272,53 @@ function displayConfidence(value: number | null): string {
   return formatDisplayConfidence(value)
 }
 
-onMounted(async () => {
-  const [cameraResponse, facesResponse, dashboardResponse] = await Promise.allSettled([listCameras(), listFaces(), listDashboards()])
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
+
+async function loadCatalog(): Promise<void> {
+  catalogLoading.value = true
+  catalogError.value = false
+  try {
+    const response = await listDashboards()
+    if (disposed) return
+    dashboards.value = response.dashboards
+    orgName.value = response.org_name || store.activeOrgName || ''
+    selectedId.value = dashboards.value[0]?.id ?? ''
+  } catch {
+    catalogError.value = true
+    return
+  } finally {
+    catalogLoading.value = false
+  }
+  if (!selectedId.value) return
+  const [cameraResponse, facesResponse] = await Promise.allSettled([
+    listCameras(), dashboards.value.some(item => item.id === 'face') ? listFaces() : [],
+  ])
   if (cameraResponse.status === 'fulfilled') cameras.value = cameraResponse.value
   if (facesResponse.status === 'fulfilled') faceLibrary.value = facesResponse.value
-  if (dashboardResponse.status === 'fulfilled' && dashboardResponse.value.dashboards.length) {
-    dashboards.value = dashboardResponse.value.dashboards as DashboardDefinition[]
-    orgName.value = dashboardResponse.value.org_name || store.activeOrgName || ''
-    if (!dashboards.value.some((dashboard) => dashboard.id === selectedId.value)) {
-      selectedId.value = dashboards.value[0].id
-    }
-  }
-  if (selectedId.value === 'crane') await loadCraneDashboard()
-})
-
-watch(
-  () => store.activeOrgId,
-  async () => {
-    const [cameraResponse, facesResponse, dashboardResponse] = await Promise.allSettled([listCameras(), listFaces(), listDashboards()])
-    if (cameraResponse.status === 'fulfilled') cameras.value = cameraResponse.value
-    if (facesResponse.status === 'fulfilled') faceLibrary.value = facesResponse.value
-    if (dashboardResponse.status === 'fulfilled' && dashboardResponse.value.dashboards.length) {
-      dashboards.value = dashboardResponse.value.dashboards as DashboardDefinition[]
-      orgName.value = dashboardResponse.value.org_name || store.activeOrgName || ''
-      selectedId.value = dashboards.value.some((dashboard) => dashboard.id === selectedId.value)
-        ? selectedId.value
-        : dashboards.value[0].id
-    }
-    await loadDashboard()
-    if (selectedId.value === 'crane') await loadCraneDashboard()
-  },
-)
-
-// ---------------------------------------------------------------------------
-// Crane Loading dashboard
-// Truck Camera supplies entry/exit; Crane Camera supplies loading start/end.
-// ---------------------------------------------------------------------------
-interface CraneSession {
-  id: string
-  truckCamera: string
-  craneCamera: string
-  entry: string
-  exit: string
-  loadingStart: string
-  loadingEnd: string
-  dwellSeconds: number | null
-  cycleSeconds: number | null
 }
 
-const craneCameras = ref<string[]>([])
-
-const craneSessions = ref<CraneSession[]>([])
-const craneAppliedCameras = ref<string[]>([])
-const craneLoading = ref(false)
-const craneError = ref('')
-const craneLoaded = ref(false)
-const craneCameraDetails = ref<HTMLDetailsElement | null>(null)
-
-const craneState = reactive({
-  cameras: [] as string[],
-  dwellBin: null as number | null,
-  dwellPage: 1,
-  cycleSessionId: null as string | null,
-  trendDate: '',
-})
-
-const CRANE_PAGE_SIZE = 5
-const DWELL_BINS = [0, 300, 600, 900, 1200, 1500, 1800, Infinity]
-
-/** Seconds between two timestamps, or null when either side is missing. */
-function durationSeconds(a: string, b: string): number | null {
-  if (!a || !b) return null
-  const from = new Date(a).getTime()
-  const to = new Date(b).getTime()
-  if (Number.isNaN(from) || Number.isNaN(to)) return null
-  return Math.max(0, Math.round((to - from) / 1000))
-}
-
-/** Truck dwell: prefer the fact stored by the truck model, else derive it. */
-function sessionDwell(session: CraneSession): number | null {
-  return session.dwellSeconds ?? durationSeconds(session.entry, session.exit)
-}
-
-/** Crane cycle: only sessions with a real loading window have one. */
-function sessionCycle(session: CraneSession): number | null {
-  return session.cycleSeconds ?? durationSeconds(session.loadingStart, session.loadingEnd)
-}
-
-function fmtClock(value: string): string {
-  return value.length >= 16 ? value.slice(11, 16) : '—'
-}
-
-function fmtDuration(sec: number | null): string {
-  if (sec == null) return '—'
-  const m = Math.floor(sec / 60)
-  const s = Math.round(sec % 60)
-  return `${m} min ${String(s).padStart(2, '0')} sec`
-}
-
-function fmtDateTime(value: string): string {
-  if (!value) return '—'
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })
-}
-
-function dwellBinLabel(i: number): string {
-  return i >= 6 ? '≥30' : `${i * 5}–<${(i + 1) * 5}`
-}
-
-// The KPI cards, dwell histogram and loading-cycle trend are computed in
-// PostgreSQL (see backend ``crane_dashboard``); the browser only renders them.
-// ``craneSessions`` is now a single paged slice (LIMIT/OFFSET), so these
-// aggregates can no longer be derived from it.
-const craneSummaryData = ref({ total: 0, avgDwellSeconds: null as number | null, avgCycleSeconds: null as number | null })
-const craneDwellDist = ref<{ counts: number[]; maxBin: number }>({ counts: DWELL_BINS.slice(0, 7).map(() => 0), maxBin: 1 })
-const craneTrendSessions = ref<CraneSession[]>([])
-const craneDwellDrillSessions = ref<CraneSession[]>([])
-
-const craneFilteredSessions = computed(() => craneSessions.value)
-
-const craneTrendRows = computed(() =>
-  craneTrendSessions.value.filter(
-    (s) => !craneState.trendDate || s.loadingEnd.slice(0, 10) === craneState.trendDate,
-  ),
-)
-
-const craneDateOptions = computed(() => {
-  const dates = new Set(
-    craneTrendSessions.value
-      .filter((s) => s.loadingEnd)
-      .map((s) => s.loadingEnd.slice(0, 10)),
-  )
-  return [...dates].sort()
-})
-
-const craneDwellDistribution = computed(() => craneDwellDist.value)
-
-function fmtAvgDuration(sec: number | null): string {
-  if (sec == null || sec <= 0) return '—'
-  return fmtDuration(Math.round(sec))
-}
-
-const craneSummary = computed(() => ({
-  total: craneSummaryData.value.total,
-  avgDwell: fmtAvgDuration(craneSummaryData.value.avgDwellSeconds),
-  avgCycle: fmtAvgDuration(craneSummaryData.value.avgCycleSeconds),
-}))
-
-// Loading cycle trend points (SVG scatter) + dwell drill + cycle drill.
-// The Y axis scales to the longest real cycle so a 25-minute cycle is not
-// flattened against a hard-coded 10-minute ceiling.
-const craneTrendTopMinutes = computed(() => {
-  const maxSeconds = Math.max(0, ...craneTrendRows.value.map((s) => sessionCycle(s) ?? 0))
-  return Math.max(10, Math.ceil(maxSeconds / 60 / 2) * 2)
-})
-
-const craneTrendPoints = computed(() => {
-  const rows = craneTrendRows.value
-  const total = rows.length
-  const span = craneTrendTopMinutes.value * 60
-  return rows.map((s, i) => {
-    const seconds = sessionCycle(s) ?? 0
-    return {
-      x: total <= 1 ? 360 : 55 + (i * 610) / (total - 1),
-      y: Math.max(30, Math.min(190, 190 - (seconds / span) * 150)),
-      seconds,
-      session: s,
-      active: craneState.cycleSessionId === s.id,
-    }
-  })
-})
-
-const craneDwellMatches = computed(() => craneDwellDrillSessions.value)
-
-const craneCycleMatch = computed(() => {
-  if (!craneState.cycleSessionId) return null
-  return craneTrendSessions.value.find((s) => s.id === craneState.cycleSessionId)
-    ?? craneSessions.value.find((s) => s.id === craneState.cycleSessionId)
-    ?? null
-})
-
-function cranePaged(sessions: CraneSession[], page: number): CraneSession[] {
-  const total = sessions.length
-  const pages = Math.max(1, Math.ceil(total / CRANE_PAGE_SIZE))
-  return sessions.slice((Math.min(page, pages) - 1) * CRANE_PAGE_SIZE, Math.min(page, pages) * CRANE_PAGE_SIZE)
-}
-
-function toggleCraneCamera(camera: string): void {
-  if (craneState.cameras.includes(camera)) {
-    craneState.cameras = craneState.cameras.filter((c) => c !== camera)
-  } else {
-    craneState.cameras = [...craneState.cameras, camera]
-  }
-}
-
-function selectAllCraneCameras(): void {
-  craneState.cameras = [...craneCameras.value]
-}
-
-function closeCraneCameraMenu(): void {
-  if (craneCameraDetails.value) craneCameraDetails.value.open = false
-}
-
-function resetCraneFilters(): void {
-  craneState.cameras = [...craneCameras.value]
-  craneAppliedCameras.value = [...craneCameras.value]
-  craneState.dwellBin = null
-  craneState.dwellPage = 1
-  craneState.cycleSessionId = null
-  craneState.trendDate = ''
-}
-
-function selectCraneDwellBin(i: number): void {
-  if (craneState.dwellBin === i) {
-    craneState.dwellBin = null
-    craneDwellDrillSessions.value = []
-  } else {
-    craneState.dwellBin = i
-    craneState.dwellPage = 1
-    // 后端按 dwell_bin 在 SQL 内过滤并分页返回匹配会话，前端不再本地过滤。
-    void loadCraneDashboard()
-  }
-}
-
-function selectCraneCycle(id: string): void {
-  craneState.cycleSessionId = craneState.cycleSessionId === id ? null : id
-}
-
-function craneDrillPage(p: number): void {
-  craneState.dwellPage = p
-}
-
-function setCraneTrendDate(value: string): void {
-  craneState.trendDate = value
-}
-
-function craneRange(): { start: string; end: string } {
-  return currentRange()
-}
-
-async function loadCraneDashboard(): Promise<void> {
-  craneError.value = ''
-  console.log(
-    `[dashboard:crane] query history records — org="${orgName.value || store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}"`,
-  )
-  if (customRangeError.value) {
-    craneError.value = customRangeError.value
-    return
-  }
-  const selectedCameras = [...craneState.cameras]
-  const dwellBin = craneState.dwellBin
-  closeCraneCameraMenu()
-  craneLoading.value = true
-  try {
-    const { start, end } = craneRange()
-    const cameraId = selectedCameras.length && selectedCameras.length !== craneCameras.value.length
-      ? selectedCameras.join(',')
-      : undefined
-    const response = await queryCraneDashboard({ start, end, cameraId, projectId: store.projectId, dwellBin })
-
-    // SQL 计算好的 KPI / 直方图 / 趋势，直接落为渲染数据（不再本地重算）。
-    craneSummaryData.value = {
-      total: response.total,
-      avgDwellSeconds: response.stats[1]?.value ?? null,
-      avgCycleSeconds: response.stats[2]?.value ?? null,
-    }
-    craneDwellDist.value = response.dwell_distribution ?? { counts: DWELL_BINS.slice(0, 7).map(() => 0), maxBin: 1 }
-
-    const mapSession = (session: CraneDashboardSession): CraneSession => ({
-      id: session.id,
-      truckCamera: session.truck_camera || '',
-      craneCamera: session.crane_camera || '',
-      entry: session.entry || '',
-      exit: session.exit || '',
-      loadingStart: session.loading_start || '',
-      loadingEnd: session.loading_end || '',
-      dwellSeconds: session.dwell_seconds ?? null,
-      cycleSeconds: session.cycle_seconds ?? null,
-    })
-
-    craneSessions.value = (response.sessions || []).map(mapSession)
-    craneTrendSessions.value = (response.trend || []).map(mapSession)
-    // dwell_bin 下钻时，sessions 已由后端按桶过滤，直接作为钻取列表。
-    craneDwellDrillSessions.value = dwellBin != null ? (response.sessions || []).map(mapSession) : []
-
-    // 摄像机下拉列表来自后端 SQL（全窗口去重），不受分页影响。
-    craneCameras.value = response.cameras ?? []
-    const available = new Set(craneCameras.value)
-    const kept = craneState.cameras.filter((name) => available.has(name))
-    craneState.cameras = kept.length ? kept : [...craneCameras.value]
-    craneAppliedCameras.value = selectedCameras.filter((name) => available.has(name))
-    if (!craneAppliedCameras.value.length) craneAppliedCameras.value = [...craneCameras.value]
-    craneState.dwellPage = 1
-    craneState.cycleSessionId = null
-    craneState.trendDate = ''
-    craneLoaded.value = true
-  } catch (err) {
-    craneError.value = err instanceof Error ? err.message : String(err)
-    craneSessions.value = []
-    craneCameras.value = []
-    craneState.cameras = []
-    craneTrendSessions.value = []
-    craneDwellDrillSessions.value = []
-  } finally {
-    craneLoading.value = false
-  }
-}
-
-// The range preset is shared across dashboards; re-query the fact tables when it
-// changes so the Crane page always reflects the visible time window.
-watch([rangePreset, customStart, customEnd], () => {
-  if (selectedId.value === 'crane') void loadCraneDashboard()
-})
-// Event list for a session (dwell scope = truck events, cycle scope = crane events).
-function craneSessionEvents(session: CraneSession, scope: 'dwell' | 'cycle') {
-  const cam = (value: string) => value || '—'
-  if (scope === 'dwell') {
-    return [
-      { ts: session.exit, type: 'Truck Exit', cam: cam(session.truckCamera), dur: sessionDwell(session) },
-      { ts: session.entry, type: 'Truck Entry', cam: cam(session.truckCamera), dur: null as number | null },
-    ].sort((a, b) => b.ts.localeCompare(a.ts))
-  }
-  if (sessionCycle(session) == null) return []
-  return [
-    { ts: session.loadingEnd, type: 'Loading End', cam: cam(session.craneCamera), dur: sessionCycle(session) },
-    { ts: session.loadingStart, type: 'Loading Start', cam: cam(session.craneCamera), dur: null as number | null },
-  ].sort((a, b) => b.ts.localeCompare(a.ts))
-}
-
-const craneDwellEvents = computed(() => craneDwellMatches.value.flatMap((s) => craneSessionEvents(s, 'dwell')))
-const craneCycleEvents = computed(() => (craneCycleMatch.value ? craneSessionEvents(craneCycleMatch.value, 'cycle') : []))
-
+onMounted(loadCatalog)
 </script>
 
 <template>
-  <section class="dashboard-page">
+  <section class="dashboard-page" :class="{ 'port-page': portPage }">
     <div class="page-head">
       <div>
         <h1>Dashboards</h1>
-        <p class="subtitle">Configurable analytics dashboards. Each AI model provides a dashboard template that is rendered by a shared engine.</p>
+        <p v-if="portPage" class="subtitle">Port analytics — crane cycles and truck dwell.</p>
+        <p v-else-if="selectedDashboard" class="subtitle">Configurable analytics dashboards. Each AI model provides a dashboard template that is rendered by a shared engine.</p>
       </div>
-      <span v-if="orgName" class="pill">{{ orgName }}</span>
+      <span v-if="orgName && !portPage" class="pill">{{ orgName }}</span>
     </div>
 
-    <div class="config-layout dashboard-layout">
+    <p v-if="catalogLoading" role="status">Loading dashboards...</p>
+    <div v-else-if="catalogError" role="alert">
+      Could not load dashboards.
+      <button class="btn" @click="loadCatalog">Retry</button>
+    </div>
+    <p v-else-if="!selectedDashboard" role="status">No dashboards available for this organization and project.</p>
+    <div v-else class="config-layout dashboard-layout">
       <aside class="panel side-list">
         <div class="side-title">Dashboards</div>
         <button
@@ -641,210 +335,19 @@ const craneCycleEvents = computed(() => (craneCycleMatch.value ? craneSessionEve
         </button>
       </aside>
 
-      <section class="panel config-content dashboard-content">
+      <KeepAlive>
+        <PortMonitoring v-if="portPage" :key="portPage" :dashboard="portPage" :title="selectedDashboard.title" :cameras="cameras" />
+      </KeepAlive>
+      <section v-if="!portPage" class="panel config-content dashboard-content">
         <div v-if="selectedDashboard" class="dash-head">
           <div>
             <h2>{{ selectedDashboard.title }}</h2>
             <p class="subtitle">{{ descriptions[selectedId] }}</p>
           </div>
-          <span class="pill" :class="{ gray: selectedId === 'crane' }">{{ selectedDashboard.subtitle }}</span>
+          <span class="pill">{{ selectedDashboard.subtitle }}</span>
         </div>
 
-        <!-- ===================== Crane Loading dashboard ===================== -->
-        <template v-if="selectedId === 'crane'">
-          <p class="subtitle crane-note">Truck dwell and crane loading cycles from truck and gantry crane cameras.</p>
-          <div class="dash-filters">
-            <div class="dash-filter dash-time-filter">
-              <label>Date range</label>
-              <div class="time-range-control">
-                <span class="time-range-icon">◷</span>
-                <select aria-label="Date range" v-model="rangePreset">
-                  <option value="today">Today</option>
-                  <option value="7d">Last 7 days</option>
-                  <option value="30d">Last 30 days</option>
-                  <option value="mtd">Month to date</option>
-                  <option value="custom">Custom range</option>
-                </select>
-                <span class="time-range-caret">▾</span>
-              </div>
-              <div v-if="rangePreset === 'custom'" class="custom-range">
-                <div class="custom-range-field">
-                  <label>Start date</label>
-                  <input v-model="customStart" type="date" :max="customEnd || undefined" />
-                </div>
-                <div class="custom-range-field">
-                  <label>End date</label>
-                  <input v-model="customEnd" type="date" :min="customStart || undefined" />
-                </div>
-              </div>
-              <p v-if="customRangeError" class="custom-range-error">{{ customRangeError }}</p>
-            </div>
-            <div class="dash-filter crane-camera-filter">
-              <label>Camera · multi-select</label>
-                <details ref="craneCameraDetails" class="crane-camera-details">
-                <summary class="crane-camera-display">
-                  {{ craneState.cameras.length === craneCameras.length ? 'All cameras' : craneState.cameras.length ? `${craneState.cameras.length} cameras selected` : 'Select cameras' }}
-                </summary>
-                <div class="crane-camera-menu">
-                  <label class="dash-check">
-                    <input type="checkbox" :checked="craneState.cameras.length === craneCameras.length" @change="selectAllCraneCameras" />
-                    All cameras
-                  </label>
-                  <label v-for="camera in craneCameras" :key="camera" class="dash-check">
-                    <input type="checkbox" :checked="craneState.cameras.includes(camera)" @change="toggleCraneCamera(camera)" />
-                    {{ camera }}
-                  </label>
-                </div>
-              </details>
-            </div>
-            <button class="btn primary dashboard-search" :disabled="craneLoading || !!customRangeError" @click="() => void loadCraneDashboard()">{{ craneLoading ? 'Loading…' : 'Search' }}</button>
-            <button class="btn dashboard-reset" @click="resetCraneFilters">Reset</button>
-          </div>
 
-          <p v-if="craneError" class="form-error dashboard-api-error" role="alert">Crane Loading data is unavailable ({{ craneError }}).</p>
-          <div v-else-if="craneLoading && !craneLoaded" class="detail-empty">Loading crane sessions…</div>
-          <template v-else>
-            <p v-if="craneLoaded && !craneSessions.length" class="detail-empty crane-empty-state">
-              No truck visits or crane cycles recorded for this organization in the selected range.
-            </p>
-            <div class="dash-stats crane-dash-stats kpi-count-3">
-              <div class="dash-stat">
-                <div class="dash-stat-label">Truck visits</div>
-                <div class="dash-stat-value">{{ craneSummary.total.toLocaleString() }}</div>
-              </div>
-              <div class="dash-stat good">
-                <div class="dash-stat-label">Avg truck dwell time</div>
-                <div class="dash-stat-value">{{ craneSummary.avgDwell }}</div>
-              </div>
-              <div class="dash-stat accent">
-                <div class="dash-stat-label">Avg crane cycle time</div>
-                <div class="dash-stat-value">{{ craneSummary.avgCycle }}</div>
-              </div>
-            </div>
-
-            <section class="crane-card">
-              <div class="dash-sec-head">
-                <h3>Dwell time distribution</h3>
-                <span class="dash-sec-sub">5-min buckets · click a bar to view matching sessions</span>
-              </div>
-              <div class="crane-trend dwell-trend">
-                <div
-                  v-for="(count, i) in craneDwellDistribution.counts"
-                  :key="i"
-                  class="crane-trend-col clickable"
-                  :class="{ active: craneState.dwellBin === i }"
-                  role="button"
-                  tabindex="0"
-                  @click="selectCraneDwellBin(i)"
-                >
-                  <div
-                    class="crane-trend-bar dwell"
-                    :style="{ height: `${Math.max(14, Math.round((count / craneDwellDistribution.maxBin) * 150))}px` }"
-                  ></div>
-                  <span>{{ dwellBinLabel(i) }}</span>
-                  <strong>{{ count }}</strong>
-                </div>
-              </div>
-              <div v-if="craneState.dwellBin != null" class="crane-drill">
-                <div class="dash-sec-head">
-                  <h3>Dwell {{ dwellBinLabel(craneState.dwellBin) }} min</h3>
-                  <span class="dash-sec-sub">{{ craneDwellMatches.length }} record{{ craneDwellMatches.length === 1 ? '' : 's' }} · click the chart again to clear</span>
-                </div>
-                <div v-for="session in cranePaged(craneDwellMatches, craneState.dwellPage)" :key="'dwell-' + session.id" class="crane-session">
-                  <div v-for="event in craneSessionEvents(session, 'dwell')" :key="event.type" class="crane-session-row">
-                    <div class="frame-mini"></div>
-                    <div class="crane-session-main">
-                      <div class="crane-session-time">{{ fmtDateTime(event.ts) }}</div>
-                      <div class="crane-session-cam">{{ event.cam }}</div>
-                    </div>
-                    <span class="dash-tag match">{{ event.type }}</span>
-                    <span class="crane-session-dur">{{ fmtDuration(event.dur) }}</span>
-                  </div>
-                </div>
-                <div v-if="!craneDwellMatches.length" class="detail-empty">No sessions in this bucket.</div>
-                <div v-if="craneDwellMatches.length > CRANE_PAGE_SIZE" class="dash-pager">
-                  <button class="btn" :disabled="craneState.dwellPage <= 1" @click="craneDrillPage(craneState.dwellPage - 1)">‹ Prev</button>
-                  <span class="dash-page-info">Page {{ craneState.dwellPage }} / {{ Math.ceil(craneDwellMatches.length / CRANE_PAGE_SIZE) }}</span>
-                  <button class="btn" :disabled="craneState.dwellPage >= Math.ceil(craneDwellMatches.length / CRANE_PAGE_SIZE)" @click="craneDrillPage(craneState.dwellPage + 1)">Next ›</button>
-                </div>
-              </div>
-            </section>
-
-            <section class="crane-card">
-              <div class="dash-sec-head">
-                <h3>Loading cycle trend</h3>
-                <span class="dash-sec-sub">By loading end time · click a dot to view the session</span>
-              </div>
-              <div class="crane-trend-filter">
-                <div class="dash-filter">
-                  <label>Date</label>
-                  <select @change="setCraneTrendDate(($event.target as HTMLSelectElement).value)">
-                    <option value="">All dates</option>
-                    <option v-for="date in craneDateOptions" :key="date" :value="date" :selected="craneState.trendDate === date">{{ date }}</option>
-                  </select>
-                </div>
-              </div>
-              <div v-if="craneTrendPoints.length" class="crane-line-chart">
-                <svg viewBox="0 0 720 240" role="img" aria-label="Loading cycle duration in minutes by completion time">
-                  <text x="14" y="20">min</text>
-                  <line v-for="n in 6" :key="n" x1="45" :y1="190 - (n - 1) * 30" x2="690" :y2="190 - (n - 1) * 30" stroke="#e3e8ed" />
-                  <text v-for="n in 6" :key="'t' + n" x="32" :y="194 - (n - 1) * 30" text-anchor="end">{{ ((n - 1) * craneTrendTopMinutes) / 5 }}</text>
-                  <polyline fill="none" stroke="#f0b98c" stroke-width="1.6" :points="craneTrendPoints.map((p) => `${p.x},${p.y}`).join(' ')" />
-                  <g
-                    v-for="(point, i) in craneTrendPoints"
-                    :key="point.session.id"
-                    style="cursor: pointer"
-                    @click="selectCraneCycle(point.session.id)"
-                  >
-                    <circle
-                      :cx="point.x"
-                      :cy="point.y"
-                      :r="point.active ? 7 : 5"
-                      :fill="point.active ? '#f47b20' : '#f47b20'"
-                      :stroke="point.active ? '#0d2538' : '#fff'"
-                      stroke-width="2"
-                    >
-                      <title>Cycle {{ fmtDuration(point.seconds) }} · {{ fmtClock(point.session.loadingEnd) }}</title>
-                    </circle>
-                    <text
-                      v-if="craneState.cycleSessionId ? point.active : (i % Math.max(1, Math.ceil(craneTrendPoints.length / 10)) === 0 || i === craneTrendPoints.length - 1)"
-                      :x="point.x"
-                      y="213"
-                      text-anchor="middle"
-                      :class="point.active ? 'crane-x-active' : 'crane-x-dim'"
-                    >
-                      {{ fmtClock(point.session.loadingEnd) }}
-                    </text>
-                  </g>
-                  <text x="370" y="237" text-anchor="middle">Loading end time</text>
-                </svg>
-              </div>
-              <div v-else class="dash-empty">
-                {{ craneFilteredSessions.length ? 'No completed crane loading cycles for this date - truck visits only.' : 'No truck visits or crane cycles in this range.' }}
-              </div>
-              <div v-if="craneCycleMatch" class="crane-drill">
-                <div class="dash-sec-head">
-                  <h3>Loading cycle {{ fmtDuration(sessionCycle(craneCycleMatch)) }} · {{ fmtClock(craneCycleMatch.loadingEnd) }}</h3>
-                  <span class="dash-sec-sub">click the dot again to clear</span>
-                </div>
-                <div class="crane-session">
-                  <div v-for="event in craneCycleEvents" :key="event.type" class="crane-session-row">
-                    <div class="frame-mini"></div>
-                    <div class="crane-session-main">
-                      <div class="crane-session-time">{{ fmtDateTime(event.ts) }}</div>
-                      <div class="crane-session-cam">{{ event.cam }}</div>
-                    </div>
-                    <span class="dash-tag loading">{{ event.type }}</span>
-                    <span class="crane-session-dur">{{ fmtDuration(event.dur) }}</span>
-                  </div>
-                </div>
-              </div>
-            </section>
-          </template>
-        </template>
-        <!-- =================== End Crane Loading dashboard =================== -->
-
-        <template v-if="selectedId !== 'crane'">
         <div class="dash-filters">
           <div class="dash-filter dash-time-filter">
             <label>{{ selectedId === 'face' ? 'Date range' : 'Time range' }}</label>
@@ -1072,7 +575,6 @@ const craneCycleEvents = computed(() => (craneCycleMatch.value ? craneSessionEve
           </div>
           </template>
         </template>
-        </template>
       </section>
     </div>
 
@@ -1115,3 +617,20 @@ const craneCycleEvents = computed(() => (craneCycleMatch.value ? craneSessionEve
     </div>
   </section>
 </template>
+
+<style scoped>
+.port-page .page-head { margin-bottom: 12px; }
+.port-page h1 { font-size: 22px; line-height: 1.25; }
+.port-page .subtitle { margin-top: 3px; line-height: 1.3; }
+.port-page .dashboard-layout { gap: 16px; align-items: stretch; }
+.port-page .dashboard-side-item { min-height: 49px; padding: 8px 12px; }
+.port-page .dashboard-side-item > span:first-child { gap: 2px; }
+.port-page .dashboard-side-item small { font-weight: 400; }
+.port-page .side-title { padding: 7px 10px; font-size: 11px; letter-spacing: 0; }
+@media (min-width: 1001px) {
+  .port-page .dashboard-layout { grid-template-columns: 220px minmax(0, 1fr); }
+}
+@media (max-width: 650px) {
+  .port-page .dashboard-side-item { min-width: 155px; padding-inline: 8px; }
+}
+</style>

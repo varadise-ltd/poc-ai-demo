@@ -190,21 +190,36 @@ export async function toggleRun(id: string): Promise<void> {
 // Scripts / live preview (backend-driven)
 // ---------------------------------------------------------------------------
 
+let catalogRequest = 0
+
+export function clearScriptCatalog(): void {
+  catalogRequest++
+  store.scripts = []
+  store.deletedScripts = []
+  store.selectedScriptId = ''
+  store.scriptRuns = {}
+  store.cameraRuns = {}
+  store.scriptLoading = false
+  store.scriptError = ''
+}
+
 export async function loadScripts(): Promise<void> {
+  const request = ++catalogRequest
   store.scriptLoading = true
   store.scriptError = ''
   try {
     const { scripts, runs } = await api.listScripts()
+    if (request !== catalogRequest) return
     store.scripts = scripts
     store.scriptRuns = runs
     // 校正选中项，避免指向不存在的脚本
     if (!store.scripts.some((s) => s.id === store.selectedScriptId)) {
-      store.selectedScriptId = store.scripts[0]?.id ?? 'helmet'
+      store.selectedScriptId = store.scripts[0]?.id ?? ''
     }
   } catch (err) {
-    store.scriptError = err instanceof Error ? err.message : String(err)
+    if (request === catalogRequest) store.scriptError = err instanceof Error ? err.message : String(err)
   } finally {
-    store.scriptLoading = false
+    if (request === catalogRequest) store.scriptLoading = false
   }
 }
 
@@ -223,11 +238,10 @@ export async function setActiveOrgId(orgId: string): Promise<void> {
   api.setActiveOrgId(orgId)
   store.activeOrgId = api.getActiveOrgId()
   store.selectedCamera = ''
-  store.selectedScriptId = ''
+  clearScriptCatalog()
   store.faceData = []
   store.cameras = []
   store.cameraAI = []
-  store.scripts = []
   await Promise.all([loadScripts(), loadCameras(), loadFaces(), loadCameraAI()])
 }
 
@@ -242,11 +256,10 @@ export async function setActiveProjectId(projectId: string): Promise<void> {
   api.setActiveProjectId(requested)
   store.projectId = api.getActiveProjectId()
   store.selectedCamera = ''
-  store.selectedScriptId = ''
+  clearScriptCatalog()
   store.faceData = []
   store.cameras = []
   store.cameraAI = []
-  store.scripts = []
   await Promise.all([loadScripts(), loadCameras(), loadFaces(), loadCameraAI()])
 }
 

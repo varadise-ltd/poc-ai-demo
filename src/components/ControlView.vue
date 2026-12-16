@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { auth } from '../auth'
 import {
+  canManageModels,
   listCameras as apiListCameras,
   listOrganizations,
   listScripts as apiListScripts,
@@ -288,12 +290,14 @@ watch(
 )
 
 function openScriptDetail(id: string): void {
+  if (!modelAdmin.value) return
   store.scriptDetailMode = 'edit'
   store.currentScriptDetailId = id
   store.showScriptDetail = true
 }
 
 async function removeScript(s: Script): Promise<void> {
+  if (!modelAdmin.value) return
   if (
     !window.confirm(
       `Delete the AI model "${s.name}"? It stops on every camera and its per-camera instances are removed. You can restore it afterwards from the "Deleted" list.`,
@@ -318,9 +322,29 @@ async function removeScript(s: Script): Promise<void> {
 // ---------------------------------------------------------------------------
 
 const showDeleted = ref(false)
+const modelAdmin = ref(false)
 const deletedLoading = ref(false)
 
+watch(
+  () => [auth.authenticated, auth.user?.sub, store.activeOrgId, store.projectId] as const,
+  async ([authenticated, subject, org], _, onCleanup) => {
+    let active = true
+    onCleanup(() => { active = false })
+    modelAdmin.value = false
+    store.showScriptDetail = false
+    showDeleted.value = false
+    store.deletedScripts = []
+    if (!authenticated || !subject || !org) return
+    const allowed = await canManageModels().catch(() => false)
+    if (!active || !allowed) return
+    modelAdmin.value = true
+    await loadDeletedScripts()
+  },
+  { immediate: true },
+)
+
 async function toggleDeleted(): Promise<void> {
+  if (!modelAdmin.value) return
   showDeleted.value = !showDeleted.value
   if (!showDeleted.value) return
   deletedLoading.value = true
@@ -332,6 +356,7 @@ async function toggleDeleted(): Promise<void> {
 }
 
 async function restoreScript(s: Script): Promise<void> {
+  if (!modelAdmin.value) return
   try {
     await restoreScriptRecord(s.id)
     resetScriptFilter()
@@ -341,6 +366,7 @@ async function restoreScript(s: Script): Promise<void> {
 }
 
 function addScript(): void {
+  if (!modelAdmin.value) return
   store.scriptDetailMode = 'add'
   store.currentScriptDetailId = null
   store.newScriptName = ''
@@ -354,8 +380,6 @@ onMounted(async () => {
   await Promise.all([loadScripts(), loadScriptOrganizations(), loadScriptFilterCameras(store.activeOrgId)])
   // Per-camera run state drives the Run/Stop buttons and their Online/Offline link.
   await loadAllCameraRuns()
-  // Keeps the "Deleted (n)" badge honest before the restore panel is ever opened.
-  await loadDeletedScripts()
   // 只有存在展开行时才启动轮询；无展开行不产生任何后台请求。
   syncPollTimer()
 })
@@ -392,7 +416,7 @@ watch(
           <h2>AI model setting</h2>
           <p class="subtitle">Review AI model status, descriptions, parameters and assigned cameras.</p>
         </div>
-        <div class="row-actions">
+        <div v-if="modelAdmin" class="row-actions">
           <button class="btn" @click="toggleDeleted">
             Deleted ({{ store.deletedScripts.length }})
           </button>
@@ -444,7 +468,7 @@ watch(
 
       <!-- Soft-deleted AI models: restoring re-adds the very same catalog entry,
            because deletion only flags the model and clears its runtime state. -->
-      <div v-if="showDeleted" class="deleted-panel">
+      <div v-if="modelAdmin && showDeleted" class="deleted-panel">
         <div class="deleted-head">
           <h3>Deleted AI models</h3>
           <span class="subtitle">
@@ -483,11 +507,10 @@ watch(
               <span v-if="s.organization || s.scenario" class="subtitle">
                 {{ s.organization || '—' }} · {{ s.scenario || '—' }}
               </span>
-              <div v-if="s.kpis.length" class="script-kpis">
-                <span v-for="kpi in s.kpis" :key="kpi[0]" class="script-kpi">
-                  <small>{{ kpi[0] }}</small>
-                  <strong>{{ kpi[1] }}</strong>
-                  <em>{{ kpi[2] }}</em>
+              <div v-if="s.availableOrgs?.length" class="model-orgs">
+                <strong>Available organizations:</strong>
+                <span v-for="org in s.availableOrgs" :key="org.org_id" :title="org.org_id">
+                  {{ org.org_name || org.org_id }}
                 </span>
               </div>
             </div>
@@ -505,8 +528,8 @@ watch(
               >
                 {{ modelPending[s.id] ? (isRunning(s.id) ? 'Stopping…' : 'Starting…') : (isRunning(s.id) ? 'Stop all' : 'Run all') }}
               </button>
-              <button class="btn" @click="openScriptDetail(s.id)">Detail</button>
-              <button class="btn" @click="removeScript(s)">Delete</button>
+              <button v-if="modelAdmin" class="btn" @click="openScriptDetail(s.id)">Detail</button>
+              <button v-if="modelAdmin" class="btn" @click="removeScript(s)">Delete</button>
             </div>
           </div>
           <div v-if="controlExpanded[s.id]" class="camera-script-sub">
@@ -568,14 +591,20 @@ watch(
           {{ filteredScripts ? 'No AI models match the current filters.' : 'No AI models available.' }}
         </div>
       </div>
-      <div class="notice">
-        Expand an AI model to edit the AI cam output stream of each assigned camera. Opening the
-        model name shows its runtime detail; <strong>Detail</strong> opens the configuration
-        (description, parameters and cameras).
-      </div>
     </section>
 
     <ControlModal v-if="controlSelected" />
-    <ScriptDetailModal />
+    <ScriptDetailModal v-if="modelAdmin" @organizations-changed="resetScriptFilter" />
   </section>
 </template>
+
+<style scoped>
+.model-orgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.model-orgs span:not(:last-child)::after { content: ','; }
+</style>
