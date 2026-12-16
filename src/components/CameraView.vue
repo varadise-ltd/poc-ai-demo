@@ -4,6 +4,7 @@ import { listCameras, listOrganizations, redactUrl, type OrganizationRecord } fr
 import {
   addCameraAIRecord,
   cameraRun,
+  checkCameraStatus,
   loadAllCameraRuns,
   loadCameraAI,
   loadCameras,
@@ -30,6 +31,29 @@ const filteredCameras = ref<Camera[] | null>(null)
 
 // 列表展示数据：筛选态用后端结果，否则用完整列表
 const displayedCameras = computed(() => filteredCameras.value ?? store.cameras)
+const checks = ref<Record<string, { pending: boolean; failed: boolean; message: string }>>({})
+
+async function checkInput(cam: Camera) {
+  const results = checks.value
+  if (results[cam.id]?.pending) return
+  results[cam.id] = { pending: true, failed: false, message: '' }
+  try {
+    const result = await checkCameraStatus(cam.name, cam.id)
+    if (results !== checks.value) return
+    const row = filteredCameras.value?.find(item => item.id === cam.id)
+    if (row) row.status = result.status
+    const { probe } = result
+    let message = 'Stream opened but no frame was received.'
+    if (probe.stream_ok) message = `Video received: ${probe.width} x ${probe.height}`
+    else if (!probe.valid) message = 'Invalid stream URL. Check the format.'
+    else if (!probe.reachable) message = 'Cannot reach the stream host or port.'
+    else if (!probe.message.startsWith('No frame')) message = 'Host reachable. Cannot open stream. Check the path, source and access.'
+    results[cam.id] = { pending: false, failed: !probe.stream_ok, message }
+  } catch {
+    results[cam.id] = { pending: false, failed: true, message: 'Check failed. Camera status not confirmed.' }
+  }
+  results[cam.id].message = `${new Date().toLocaleTimeString()} · ${results[cam.id].message}`
+}
 
 async function loadCameraOrganizations(): Promise<void> {
   cameraOrganizationsLoading.value = true
@@ -77,10 +101,11 @@ function resetCameraFilter(): void {
 }
 
 watch(
-  () => store.activeOrgId,
-  (orgId) => {
+  [() => store.activeOrgId, () => store.projectId],
+  ([orgId]) => {
     cameraFilterOrgId.value = orgId
     filteredCameras.value = null
+    checks.value = {}
   },
 )
 
@@ -309,8 +334,15 @@ watch(
               <span v-if="cam.organization || cam.org_admin" class="subtitle">
                 {{ cam.organization || '—' }} · {{ cam.org_admin || '—' }}
               </span>
+              <div v-if="checks[cam.id]?.message" role="status" class="subtitle" style="overflow-wrap: anywhere"
+                :style="{ color: checks[cam.id].failed ? 'var(--red)' : 'var(--green)' }">
+                {{ checks[cam.id].message }}<br />Camera ID: {{ cam.id }}
+              </div>
             </div>
             <div class="row-actions">
+              <button class="btn" :disabled="checks[cam.id]?.pending" title="Check the saved input stream and update camera status" @click="checkInput(cam)">
+                {{ checks[cam.id]?.pending ? 'Checking…' : 'Check' }}
+              </button>
               <button class="btn" @click="openCameraEditor(cam)">Edit</button>
               <button class="btn" @click="removeCamera(cam)">Delete</button>
             </div>

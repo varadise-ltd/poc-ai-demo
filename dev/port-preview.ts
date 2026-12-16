@@ -1,9 +1,21 @@
-const organization = { org_id: 'Varadise', org_name: 'Varadise', visible: true }
+const organization = { org_id: 'Varadise', org_name: 'Varadise', visible: true, status: 'active' }
 const project = { ...organization, project_id: 'default', project_name: 'Port preview' }
 const cameras = ['Quay 01', 'Quay 02'].map((name, index) => ({
   ...project, id: `preview-${index}`, name, organization: organization.org_id,
   status: 'online', rtmp: `demo://quay/${index}`, resolution: '1280x720', rotate: 0,
 }))
+const cameraList = [...cameras, {
+  ...cameras[0], id: 'preview-offline', name: 'Quay 03', status: 'offline', rtmp: 'demo://quay/unavailable',
+}]
+
+export function previewCameraCheck(name: string) {
+  const camera = cameraList.find(item => item.name === name)
+  if (!camera) return
+  const probe = camera.status === 'online'
+    ? { stream_ok: true, width: 1280, height: 720, message: 'Valid video stream' }
+    : { stream_ok: false, message: 'Stream could not be opened' }
+  return { name, camera_id: camera.id, status: camera.status, probe: { valid: true, reachable: true, ...probe } }
+}
 const scripts = [
   { id: 'port', name: 'Port Trunk-detection', detector_type: 'port_terminal' },
   { id: 'port_crane', name: 'Port Crane-detection', detector_type: 'port_crane' },
@@ -92,7 +104,7 @@ export function previewData(path: string, params: URLSearchParams) {
     case '/api/projects/default': return project
     case '/api/scripts/management-permissions': return { can_manage_models: false }
     case '/api/scripts': return scripts
-    case '/api/cameras': return cameras
+    case '/api/cameras': return cameraList.filter(camera => !params.get('status') || camera.status === params.get('status'))
     case '/api/camera-ai': return scripts.flatMap((model, index) => cameras.map((camera, position) => ({
       iid: index * cameras.length + position + 1, camera: camera.name, script_id: model.id, name: model.name, enabled: true,
     })))

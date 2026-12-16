@@ -693,8 +693,12 @@ export function applyCameraStatus(name: string, status: 'online' | 'offline'): v
 }
 
 // 探测摄像机输入流并持久化其 online/offline 状态到后端与数据库
-export async function checkCameraStatus(name: string): Promise<api.CameraCheckResult> {
+export async function checkCameraStatus(name: string, cameraId?: string): Promise<api.CameraCheckResult> {
+  const { activeOrgId, projectId } = store
   const res = await api.checkCameraStream(name)
+  if (activeOrgId !== store.activeOrgId || projectId !== store.projectId || (cameraId && res.camera_id !== cameraId)) {
+    throw new Error('Camera selection changed during check.')
+  }
   applyCameraStatus(name, res.status)
   return res
 }
