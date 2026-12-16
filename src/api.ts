@@ -730,6 +730,16 @@ export async function queryDashboard(
   return handle<DashboardQueryResult>(await request(`${BASE_URL}/api/dashboard/${encodeURIComponent(dashboardId)}/query${qs ? `?${qs}` : ''}`))
 }
 
+export const portEventLabels: Record<string, string> = {
+  LOAD: 'Loading', DISCHARGE: 'Unloading', IDLE: 'Idle gap', HATCH: 'Hatch',
+  IN_EMPTY: 'In · Empty', IN_LOADED: 'In · Loaded', IN: 'In', LOADED: 'Loaded', OUT: 'Out',
+}
+
+export async function getPortMonitoring(scriptId: string, cameraId: string, start: string): Promise<PortReport> {
+  const params = new URLSearchParams({ script_id: scriptId, camera_id: cameraId, start })
+  return handle<PortReport>(await request(`${BASE_URL}/api/port/monitoring?${params}`))
+}
+
 export interface PortReport {
   total: number
   average_seconds: number | null
@@ -744,14 +754,45 @@ export interface PortReport {
   }[]
 }
 
-export async function queryPortDashboard(
-  dashboard: 'crane' | 'truck', filters: { start: string; end: string; cameraId: string },
-  limit: number, offset: number,
-): Promise<PortReport> {
-  const params = new URLSearchParams({
-    start: filters.start, end: filters.end, limit: String(limit), offset: String(offset),
-  })
+export interface PortSession {
+  id: string
+  camera: string
+  start: string
+  end: string
+  seconds: number
+}
+
+export interface PortAnalytics {
+  average_seconds: number | null
+  entries: number | null
+  trucks_per_day: number | null
+  days: number
+  sessions: PortSession[]
+}
+
+type PortFilters = { scriptId: string; start: string; end: string; cameraIds?: string[]; cameraId?: string }
+
+function portParams(filters: PortFilters) {
+  const params = new URLSearchParams({ script_id: filters.scriptId, start: filters.start, end: filters.end })
   if (filters.cameraId) params.set('camera_id', filters.cameraId)
+  filters.cameraIds?.forEach(id => params.append('camera_ids', id))
+  return params
+}
+
+export async function queryPortAnalytics(dashboard: 'crane' | 'truck', filters: PortFilters) {
+  const params = portParams(filters)
+  params.set('analytics', 'true')
+  const result = await handle<PortAnalytics>(await request(`${BASE_URL}/api/dashboard/${dashboard}/query?${params}`))
+  if (!Array.isArray(result.sessions)) throw new Error('Port analytics unavailable. Check the dashboard service version.')
+  return result
+}
+
+export async function queryPortDashboard(
+  dashboard: 'crane' | 'truck', filters: PortFilters, limit: number, offset: number,
+): Promise<PortReport> {
+  const params = portParams(filters)
+  params.set('limit', String(limit))
+  params.set('offset', String(offset))
   return handle<PortReport>(await request(`${BASE_URL}/api/dashboard/${dashboard}/query?${params}`))
 }
 
@@ -1679,9 +1720,10 @@ export interface GateLiveInfo {
   lines: GateLiveLine[]
 }
 
-export async function getGateLive(cameraId: string, scriptId?: string): Promise<GateLiveInfo> {
+export async function getGateLive(cameraId: string, scriptId?: string, previewStart?: string): Promise<GateLiveInfo> {
   const q = new URLSearchParams({ camera_id: cameraId })
   if (scriptId) q.set('script_id', scriptId)
+  if (previewStart) q.set('preview_start', previewStart)
   const res = await request(`${BASE_URL}/api/gates/live?${q.toString()}`)
   return handle<GateLiveInfo>(res)
 }

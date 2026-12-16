@@ -1,19 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { fetchTenantAsset, getCraneJobs, getCraneLive, getFaceLive, getGateLive, getPickupBayLive, getPortOverview, getRoi, isNormalizedRoiPoints, listOrganizations, probeStream, snapshotUrl, streamUrl } from '../api'
-import type { CraneJob, CraneLiveInfo, FaceLiveInfo, GateLiveInfo, PickupBayLiveInfo, PortOverview, RoiPolygon } from '../api'
+import { countHistoryEvents, fetchTenantAsset, getCraneLive, getGateLive, getPickupBayLive, getPortMonitoring, getRoi, isNormalizedRoiPoints, listHistoryEvents, listOrganizations, portEventLabels, probeStream, snapshotUrl, streamUrl } from '../api'
+import type { CraneLiveInfo, GateLiveInfo, PickupBayLiveInfo, PortReport, RoiPolygon } from '../api'
 import type { Camera, EventItem, Script } from '../types'
 import { formatDisplayConfidence } from '../confidence'
 import {
-  clearEvents,
+  alertToEvent,
   loadCameraAI,
   loadCameras,
-  loadHistoryEvents,
-  loadDetectionEvents,
-  loadScriptCameraRuns,
   loadScripts,
   refreshSelectedScriptRun,
-  scriptHasRunningCamera,
   selectedScript,
   selectedScriptRun,
   store,
@@ -27,16 +23,12 @@ const isRunning = computed(() =>
   availableScripts.value.some((script) => script.id === store.selectedScriptId) &&
   selectedScriptRun.value.status === 'running',
 )
-// Port panels are cross-camera. The selected preview camera may be the truck
-// worker while the crane worker runs on the other assigned camera.
-const isPortMonitoringRunning = computed(() =>
-  !!store.selectedScriptId && scriptHasRunningCamera(store.selectedScriptId),
-)
 
 // 预览显示开关（纯前端）：Preview / Stop Preview 只控制是否显示预览画面，
 // 与后端 AI model 是否 running 无关。后端 worker 只在 AI model 页手动 Stop
 // 才停止，否则一直保持 running。
 const previewing = ref(false)
+let previewStart: Date | null = null
 const streamEpoch = ref(0)
 const streamHasFrame = ref(false)
 const streamConnectionError = ref(false)
@@ -285,38 +277,24 @@ const selectedCameraLabel = computed(() => {
 })
 
 let pollTimer: number | null = null
-let craneJobsTimer: number | null = null
 let pollInFlight = false
 
-async function togglePreview(): Promise<void> {
+function togglePreview(): void {
   // 仅切换预览显示，绝不启动/停止后端 AI model。后端 model 的运行状态
   // 只在 AI model 页通过 Run/Stop 改变。停止中的 model 不可预览（按钮已禁用）。
   if (!previewing.value && !isRunning.value) return
   previewing.value = !previewing.value
-  if (!previewing.value) stopStreamRecovery()
   if (previewing.value) {
     restartStream()
-    await loadPreviewRoi()
-    await loadPreviewHistory()
-    void loadCraneJobs()
+    void loadPreviewRoi()
+    void pollTick()
   }
-}
-
-async function loadPreviewHistory(): Promise<void> {
-  const end = new Date()
-  const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
-  await loadHistoryEvents({
-    scriptId: store.selectedScriptId,
-    cameraId: monitorCamera.value,
-    start: start.toISOString(),
-    end: end.toISOString(),
-  })
 }
 
 /** 點擊 History 按鈕：記錄 org（name + id）供前後端日誌對照。 */
 function openHistory(): void {
   console.log(
-    `[history] opened from AI Cam Live — org="${store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}" scriptId="${store.selectedScriptId}" camera="${monitorCamera.value}"`,
+    `[history] opened from AI Cam Live — org="${store.activeOrgName || store.activeOrgId}" orgId="${store.activeOrgId}" scriptId="${store.selectedScriptId}" camera="${store.selectedCamera}"`,
   )
   store.showHistory = true
 }
@@ -331,7 +309,6 @@ function openHistory(): void {
 // itself is an MJPEG stream; these intervals control the accompanying live
 // statistics, not the camera frame rate.
 const LIVE_POLL_MS = 1000
-const CRANE_JOBS_POLL_MS = 1000
 const IDLE_POLL_MS = 15000
 
 async function pollTick(): Promise<void> {
@@ -350,47 +327,51 @@ async function pollTick(): Promise<void> {
 
 async function pollTickInternal(): Promise<void> {
   await refreshSelectedScriptRun()
-  if (isPortScript.value) {
-    // Refresh every assigned camera because the selected preview camera is not
-    // necessarily the camera that owns the Crane worker.
-    await loadScriptCameraRuns(store.selectedScriptId)
+  const session = previewStart
+  if (!session || !isRunning.value) return
+  const camera = store.selectedCamera
+  const cameraId = store.cameras.find(item => item.name === camera)?.id
+  if (!cameraId) return
+  const scriptId = store.selectedScriptId
+  const start = session.toISOString()
+  const filters = { scriptId, cameraId, start }
+  const tasks: Promise<void>[] = [
+    listHistoryEvents({ ...filters, limit: OVERLAY_EVENT_LIMIT }).then(async rows => {
+      if (session !== previewStart) return
+      monitorEvents.value = rows.map(alertToEvent).filter(event =>
+        event.camera === camera && (event.timestamp ?? 0) >= session.getTime())
+      if (portTitle.value) return
+      const total = rows.length < OVERLAY_EVENT_LIMIT ? monitorEvents.value.length : await countHistoryEvents(filters)
+      if (session === previewStart) detectionCount.value = total
+    }),
+  ]
+  if (portTitle.value) {
+    tasks.push(getPortMonitoring(scriptId, cameraId, start).then(result => {
+      if (session === previewStart) portReport.value = result
+    }))
+    if (isPortCrane.value) tasks.push(getCraneLive(camera, scriptId).then(result => {
+      if (session === previewStart) craneLive.value = result
+    }))
+  } else if (isCountingScript.value) {
+    tasks.push(getGateLive(camera, scriptId, start).then(result => {
+      if (session === previewStart) gateLive.value = result
+    }))
+  } else if (isPickupBayScript.value) {
+    tasks.push(getPickupBayLive(camera, scriptId).then(result => {
+      if (session !== previewStart) return
+      const trucks = result.trucks.filter(row => row.entered_at && Date.parse(row.entered_at) >= session.getTime())
+      pickupBayLive.value = { ...result, trucks, trucks_in_roi: trucks.length }
+    }))
   }
-  if (!isRunning.value && !isPortMonitoringRunning.value) return
-  // 岸桥 crane 实时读数 + job 列表：只要相机 online + 模型 running 就持续刷新，
-  // 不依赖是否在 preview（quay crane cycle 面板需在未 preview 时也展示 list）。
-  if (isPortCrane.value && isPortMonitoringRunning.value) {
-    void loadCraneLive()
-    void loadCraneJobs()
-  }
-  // 跨相机港口总览同样在运行期间保持刷新（trucks + crane jobs 汇总）。
-  if (isPortScript.value && isPortMonitoringRunning.value) {
-    void loadPortOverview()
-  }
-  if (isPickupBayScript.value) void loadPickupBayLive()
-  // 其余实时统计只在真正预览时才需要，未 preview 时不拉，避免无谓轮询。
-  if (!previewing.value) return
-  void loadDetectionEvents()
-  void loadGateLive()
-  void loadFaceLive()
-  if (isCountingScript.value && !store.historyEvents.length) void loadPreviewHistory()
+  const results = await Promise.allSettled(tasks)
+  if (session !== previewStart) return
+  const failed = results.find(result => result.status === 'rejected')
+  monitorError.value = failed ? String(failed.reason) : ''
 }
 
 function restartPollTimer(): void {
   if (pollTimer) window.clearInterval(pollTimer)
   pollTimer = window.setInterval(() => void pollTick(), previewing.value ? LIVE_POLL_MS : IDLE_POLL_MS)
-  // 岸桥 job 列表独立高频刷新：只要 Crane 来源相机 online + 任一 Port
-  // worker running 就刷新，无论当前 preview 选择哪台相机。
-  if (craneJobsTimer) window.clearInterval(craneJobsTimer)
-  craneJobsTimer = window.setInterval(() => {
-    if (
-      store.activeTab === 'demo' &&
-      isPortMonitoringRunning.value &&
-      isPortCrane.value &&
-      craneSourceOnline.value
-    ) {
-      void loadCraneJobs()
-    }
-  }, CRANE_JOBS_POLL_MS)
 }
 
 function startPolling(): void {
@@ -398,30 +379,25 @@ function startPolling(): void {
   void pollTick()
 }
 
-// 预览开关切换时调整轮询节奏：预览中高频（5s），未预览低频（15s）。
-watch(previewing, () => restartPollTimer())
+watch(previewing, (active) => {
+  previewStart = active ? new Date() : null
+  if (!active) stopStreamRecovery()
+  monitorEvents.value = []
+  detectionCount.value = 0
+  monitorError.value = ''
+  gateLive.value = null
+  craneLive.value = null
+  portReport.value = null
+  pickupBayLive.value = null
+  restartPollTimer()
+}, { flush: 'sync' })
 
 function stopPolling(): void {
   if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
-  if (craneJobsTimer) {
-    window.clearInterval(craneJobsTimer)
-    craneJobsTimer = null
-  }
-  gateLive.value = null
-  gateLiveError.value = ''
-  faceLive.value = null
-  faceLiveError.value = ''
-  craneLive.value = null
-  craneLiveError.value = ''
-  craneJobs.value = []
-  craneJobsError.value = ''
-  portOverview.value = null
-  portOverviewError.value = ''
-  pickupBayLive.value = null
-  pickupBayLiveError.value = ''
+  previewStart = null
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +406,6 @@ function stopPolling(): void {
 // 统计口径与后端一致：ROI 内人数取 worker 最近一帧（检测器已按 ROI 过滤），
 // 累计人数与 in/out 都来自后端持久化的 facts，与正式报表同源。
 const gateLive = ref<GateLiveInfo | null>(null)
-const gateLiveError = ref('')
 const isCountingScript = computed(() => selectedScript.value?.isCounting === true)
 // Pedestrian / Vehicle 在 ROI 内计数（画 ROI，无 IN/OUT）：覆盖 ROI 计数模型
 // （isRoiCounting）与旧的隔离线模型（isSegregation），只统计人员/交通工具数量。
@@ -439,29 +414,16 @@ const isSegregation = computed(() =>
 )
 const roiPeopleLabel = computed(() => (gateLive.value?.roi_configured ? 'People in ROI (now)' : 'People (now, whole frame)'))
 
-// ---------------------------------------------------------------------------
-// 人脸识别实时读数（仿照 People Counting 展示）
-// ---------------------------------------------------------------------------
-const faceLive = ref<FaceLiveInfo | null>(null)
-const faceLiveError = ref('')
-const isFaceScript = computed(() => selectedScript.value?.isFace === true)
-
-// ---------------------------------------------------------------------------
-// 港口实时读数（Port Terminal Truck 装卸區 + Port Quay Crane 吊具視角）
-// ---------------------------------------------------------------------------
-// ``port``（port_terminal）是计数脚本，IN/OUT 走 GatePipeline 计数面板；这里
-// 额外展示装卸區佔用時長 + 装卸代理（静止启发）。``port_crane`` 非计数脚本，
-// 这里展示 crane cycle 阶段（pick-up / landing / hatch / idle）。
+const monitorEvents = ref<EventItem[]>([])
+const detectionCount = ref(0)
+const monitorError = ref('')
+const portReport = ref<PortReport | null>(null)
+const isPortCrane = computed(() => selectedScript.value?.detectorType === 'port_crane')
+const portTitle = computed(() => isPortCrane.value ? 'Crane Monitoring'
+  : selectedScript.value?.detectorType === 'port_terminal' ? 'Truck Monitoring' : '')
 const craneLive = ref<CraneLiveInfo | null>(null)
-const craneLiveError = ref('')
-// 岸桥作业循环列表：每次「抓取集装箱 → 放置集装箱」一个 job，展示两个时间点
-// （pick-up / landing）与对应时间差（每次装卸一个集装箱的耗时）。
-const craneJobs = ref<CraneJob[]>([])
-const craneJobsError = ref('')
 const isPickupBayScript = computed(() => selectedScript.value?.isPickupBay === true || selectedScript.value?.detectorType === 'pickup_bay')
-const isPortScript = computed(() => selectedScript.value?.isPort === true && !isPickupBayScript.value)
 const pickupBayLive = ref<PickupBayLiveInfo | null>(null)
-const pickupBayLiveError = ref('')
 const pickupBayThreshold = computed(() => {
   const param = selectedScript.value?.params?.find((item) => item.key === 'STOP_TOO_LONG_THRESHOLD')
   return typeof param?.value === 'number' ? param.value : 120
@@ -470,117 +432,12 @@ const pickupBayOverdue = computed(() =>
   (pickupBayLive.value?.trucks ?? []).filter((vehicle) => (vehicle.dwell_seconds ?? 0) >= pickupBayThreshold.value),
 )
 
-async function loadPickupBayLive(): Promise<void> {
-  if (!isPickupBayScript.value || !isRunning.value || !store.selectedCamera) {
-    pickupBayLive.value = null
-    return
-  }
-  try {
-    pickupBayLive.value = await getPickupBayLive(store.selectedCamera, store.selectedScriptId)
-    pickupBayLiveError.value = ''
-  } catch (err) {
-    pickupBayLiveError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-// 港口两类模型按 detector_type 区分（ROI 为核心）：port_terminal = 集卡装卸區
-//（车辆进入/离开 ROI 计算停留时长，箭头仅示意）；port_crane = 岸橋吊具 cycle；
-// port_combined = 一个模型同时覆盖 truck + crane 两块读数。
-// Combined port monitoring is intentionally cross-camera: choosing the lane
-// preview must still show the quay-crane panel, and choosing the quay preview
-// must still show the truck overview. ``viewRole`` selects the worker's input,
-// not which monitoring panels the operator may see.
-const isPortCrane = computed(() =>
-  ['port_crane', 'port_combined'].includes(selectedScript.value?.detectorType ?? ''),
-)
-// A combined model normally has one ``viewRole=crane`` assignment and one
-// ``viewRole=truck`` assignment.  Always query Crane facts using the dedicated
-// crane camera, even while the user is previewing the truck camera.  For a
-// standalone Crane model or a legacy combined assignment without roles, fall
-// back to the selected camera.
-const craneSourceCamera = computed(() => {
-  const scriptId = store.selectedScriptId
-  if (!scriptId || !isPortCrane.value) return ''
-  const instances = store.cameraAI.filter(
-    (item) => item.scriptId === scriptId && item.enabled,
-  )
-  const craneInstance = instances.find(
-    (item) => (item.viewRole ?? '').trim().toLowerCase() === 'crane',
-  )
-  if (craneInstance) return craneInstance.camera
-  const selectedInstance = instances.find((item) => item.camera === store.selectedCamera)
-  if ((selectedInstance?.viewRole ?? '').trim().toLowerCase() !== 'truck') {
-    return store.selectedCamera
-  }
-  return instances.find((item) => (item.viewRole ?? '').trim().toLowerCase() !== 'truck')?.camera ?? ''
-})
-const craneSourceOnline = computed(
-  () => store.cameraStatus[craneSourceCamera.value] === 'online',
-)
-
-async function loadCraneLive(): Promise<void> {
-  if (!isPortCrane.value || !craneSourceCamera.value) {
-    craneLive.value = null
-    return
-  }
-  try {
-    craneLive.value = await getCraneLive(craneSourceCamera.value, store.selectedScriptId)
-    craneLiveError.value = ''
-  } catch (err) {
-    craneLiveError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-async function loadCraneJobs(): Promise<void> {
-  if (!isPortCrane.value || !craneSourceCamera.value) {
-    craneJobs.value = []
-    return
-  }
-  try {
-    craneJobs.value = await getCraneJobs(store.selectedScriptId, 20, craneSourceCamera.value)
-    craneJobsError.value = ''
-  } catch (err) {
-    craneJobsError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
 function formatDurationSeconds(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—'
   const s = Math.round(value)
   if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
   return `${m}m${String(s % 60).padStart(2, '0')}s`
-}
-
-function craneJobTypeLabel(jobType: string): string {
-  switch (jobType) {
-    case 'LOAD':
-      return 'loading (onto trailer)'
-    case 'DISCHARGE':
-      return 'unloading (off trailer)'
-    case 'HATCH':
-      return 'hatch cover'
-    default:
-      return jobType
-  }
-}
-
-// 跨相机港口总览：trucks（在 ROI 内 + 停留时长）+ crane jobs（抓取/放置 + 装货
-// 时长）+ 时间窗融合。view_role 让同一 port_combined 模型可分挂在多台车道/岸桥
-// 相机上，这里按 script_id 汇总所有相机的事实。
-const portOverview = ref<PortOverview | null>(null)
-const portOverviewError = ref('')
-
-async function loadPortOverview(): Promise<void> {
-  if (!isPortScript.value) {
-    portOverview.value = null
-    return
-  }
-  try {
-    portOverview.value = await getPortOverview(store.selectedScriptId)
-    portOverviewError.value = ''
-  } catch (err) {
-    portOverviewError.value = err instanceof Error ? err.message : String(err)
-  }
 }
 
 function formatTime(value: string): string {
@@ -591,40 +448,6 @@ function formatTime(value: string): string {
 function formatSeconds(value: number | null | undefined): string {
   return value == null || !Number.isFinite(value) ? '…' : `${value.toFixed(1)} s`
 }
-
-async function loadFaceLive(): Promise<void> {
-  if (!isFaceScript.value || !isRunning.value || !store.selectedCamera) {
-    faceLive.value = null
-    return
-  }
-  try {
-    faceLive.value = await getFaceLive(store.selectedCamera, store.selectedScriptId)
-    faceLiveError.value = ''
-  } catch (err) {
-    faceLiveError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Realtime monitoring scope
-// ---------------------------------------------------------------------------
-// The previewed camera is only one of the AI model's cameras, and every camera
-// runs its own worker. The event lists below used to hard-filter on the
-// previewed camera, so switching to another camera was the only way to see the
-// others. Detection history spans every camera of the AI model, so give the
-// monitoring lists the same choice (default: all cameras).
-const monitorCamera = ref('all')
-const monitorCameras = computed<string[]>(() => selectedScript.value?.cameras ?? [])
-
-/** Detection events of the selected AI model within the chosen camera scope. */
-const monitorEvents = computed<EventItem[]>(() => {
-  const script = selectedScript.value
-  return store.detectionEvents.filter(
-    (e) =>
-      (e.script === script.name || e.script === script.id) &&
-      (monitorCamera.value === 'all' || e.camera === monitorCamera.value),
-  )
-})
 
 /**
  * Stable key for the live event rows. Durable events carry ``eventId``; the
@@ -640,10 +463,6 @@ function feedKey(e: EventItem): string {
 // 避免长文本遮挡整个视频区域）。点击任意一条仍可打开 Result detail。
 const OVERLAY_EVENT_LIMIT = 5
 const overlayEvents = computed<EventItem[]>(() => monitorEvents.value.slice(0, OVERLAY_EVENT_LIMIT))
-
-watch(monitorCamera, () => {
-  if (isCountingScript.value && previewing.value) void loadPreviewHistory()
-})
 
 // ---------------------------------------------------------------------------
 // 实时事件：直接逐条展示（不再按 5 分钟聚合）。点击任意一行打开 Result detail。
@@ -679,35 +498,9 @@ const crossLineHint = computed(() => {
   return crossed === 0 && live.roi_people.session > 0
 })
 
-async function loadGateLive(): Promise<void> {
-  if (!isCountingScript.value || !isRunning.value || !store.selectedCamera) {
-    gateLive.value = null
-    return
-  }
-  try {
-    gateLive.value = await getGateLive(store.selectedCamera, store.selectedScriptId)
-    gateLiveError.value = ''
-  } catch (err) {
-    gateLiveError.value = err instanceof Error ? err.message : String(err)
-  }
-}
-
-watch([() => store.selectedCamera, () => store.selectedScriptId], () => {
-  restartStream()
-  gateLive.value = null
-  faceLive.value = null
-  craneLive.value = null
-  craneJobs.value = []
-  portOverview.value = null
-  if (isRunning.value || isPortMonitoringRunning.value) {
-    void loadGateLive()
-    void loadFaceLive()
-    void loadPickupBayLive()
-    void loadCraneLive()
-    void loadCraneJobs()
-    void loadPortOverview()
-    void loadPreviewHistory()
-  }
+watch([() => store.selectedCamera, () => store.selectedScriptId, () => store.activeOrgId, () => store.activeProjectName], () => {
+  previewing.value = false
+  if (store.activeTab === 'demo' && !selectionBusy.value) void refreshSelectedScriptRun()
 })
 
 // 切换摄像机后，下拉里只剩该摄像机可用（已启用）的 AI model。
@@ -717,22 +510,7 @@ watch([() => store.selectedCamera, () => store.selectedScriptId], () => void loa
 // 运行状态与统计保持一致：worker 在别处（本页 Preview 或 AI model 页 Run）
 // 启动/停止后，本页自动跟随，无需刷新页面。轮询本身一直运行（见 pollTick）。
 watch(isRunning, (running) => {
-  if (running || isPortMonitoringRunning.value) {
-    void loadGateLive()
-    void loadFaceLive()
-    void loadCraneLive()
-    void loadCraneJobs()
-    void loadPortOverview()
-  } else if (!isPortMonitoringRunning.value) {
-    gateLive.value = null
-    faceLive.value = null
-    craneLive.value = null
-    craneJobs.value = []
-    portOverview.value = null
-    // 模型已停止：预览随之关闭（停止中的 model 不可预览）。
-    previewing.value = false
-    stopStreamRecovery()
-  }
+  if (!running) previewing.value = false
 })
 
 function togglePause(): void {
@@ -953,34 +731,24 @@ onBeforeUnmount(() => {
         <div class="panel-title">
           <div>
             <h2>Realtime monitoring</h2>
-            <p class="subtitle">Results from the selected script and camera scope.</p>
+            <p class="subtitle">{{ store.selectedCamera }} · {{ previewing ? 'Current preview' : 'Preview stopped' }}</p>
           </div>
           <div style="display: flex; align-items: end; gap: 12px">
-            <label class="monitor-scope">
-              <span>Camera</span>
-              <select v-model="monitorCamera">
-                <option value="all">All cameras</option>
-                <option v-for="c in monitorCameras" :key="c" :value="c">{{ c }}</option>
-              </select>
-            </label>
             <button class="btn" @click="openHistory">History</button>
           </div>
         </div>
 
-        <div class="stat-row">
+        <p v-if="monitorError" class="subtitle" style="color: var(--red)" role="alert">{{ monitorError }}</p>
+        <div v-if="previewing && !portTitle" class="stat-row">
           <div class="stat">
             <div class="stat-label">Detections</div>
-            <div class="stat-value">{{ monitorEvents.length }}</div>
-            <span class="subtitle">
-              Live statistics from the running AI model · detailed results are available in History
-            </span>
+            <div class="stat-value">{{ detectionCount }}</div>
             <span v-if="gateLive?.mode === 'MOCK'" class="gate-live-badge">DEMO</span>
           </div>
           <p v-if="gateLive?.mode === 'MOCK'" class="subtitle">
             The camera is unavailable, so this run uses demo frames. Demo crossings are excluded
             from the counters (and from the stored report).
           </p>
-          <p v-if="gateLiveError" class="subtitle" style="color: var(--red)">{{ gateLiveError }}</p>
           <template v-if="gateLive && gateLive.running && gateLive.run_id">
             <div class="gate-live-stats">
               <div class="gate-live-stat">
@@ -992,43 +760,21 @@ onBeforeUnmount(() => {
                 <strong class="gate-live-value">{{ gateLive.roi_vehicles.now }}</strong>
               </div>
               <div class="gate-live-stat">
-                <span class="gate-live-label">{{ isSegregation ? 'People (this run)' : 'People in ROI (this run)' }}</span>
+                <span class="gate-live-label">People (this preview)</span>
                 <strong class="gate-live-value">{{ gateLive.roi_people.session }}</strong>
               </div>
               <div class="gate-live-stat" v-if="isSegregation">
-                <span class="gate-live-label">Vehicles (this run)</span>
+                <span class="gate-live-label">Vehicles (this preview)</span>
                 <strong class="gate-live-value">{{ gateLive.roi_vehicles.session }}</strong>
-              </div>
-              <div class="gate-live-stat">
-                <span class="gate-live-label">People today (cumulative)</span>
-                <strong class="gate-live-value">{{ gateLive.roi_people.day }}</strong>
-              </div>
-              <div class="gate-live-stat" v-if="isSegregation">
-                <span class="gate-live-label">Vehicles today (cumulative)</span>
-                <strong class="gate-live-value">{{ gateLive.roi_vehicles.day }}</strong>
-              </div>
-              <div class="gate-live-stat">
-                <span class="gate-live-label">People total (cumulative)</span>
-                <strong class="gate-live-value">{{ gateLive.roi_people.total }}</strong>
-              </div>
-              <div class="gate-live-stat" v-if="isSegregation">
-                <span class="gate-live-label">Vehicles total (cumulative)</span>
-                <strong class="gate-live-value">{{ gateLive.roi_vehicles.total }}</strong>
               </div>
               <template v-if="!isSegregation">
                 <div class="gate-live-stat">
-                  <span class="gate-live-label">IN (this run)</span>
+                  <span class="gate-live-label">IN (this preview)</span>
                   <strong class="gate-live-value in">{{ gateLive.session.in }}</strong>
                 </div>
                 <div class="gate-live-stat">
-                  <span class="gate-live-label">OUT (this run)</span>
+                  <span class="gate-live-label">OUT (this preview)</span>
                   <strong class="gate-live-value out">{{ gateLive.session.out }}</strong>
-                </div>
-                <div class="gate-live-stat">
-                  <span class="gate-live-label">IN / OUT today</span>
-                  <strong class="gate-live-value">
-                    {{ gateLive.day.in }} / {{ gateLive.day.out }}
-                  </strong>
                 </div>
               </template>
             </div>
@@ -1051,7 +797,7 @@ onBeforeUnmount(() => {
               static / slow-moving objects detected across multiple frames are deduplicated.
             </p>
             <p v-if="!isSegregation && crossLineHint" class="subtitle" style="color: var(--yellow, #d29922)">
-              {{ gateLive.roi_people.session }} person(s) were detected inside the ROI this run, but
+              {{ gateLive.roi_people.session }} person(s) were detected inside the ROI this preview, but
               nobody has crossed a count line yet. A line can only count a passage when a person’s
               box centre travels from one side of it to the other — redraw the line across the
               actual walking path (a line hugging the frame edge, or the ROI border, is never
@@ -1060,133 +806,47 @@ onBeforeUnmount(() => {
           </template>
           <p v-else-if="gateLive && gateLive.running" class="subtitle">
             Waiting for the running worker to report its first frame…
-          </p>          <p v-else class="subtitle">
-            {{ selectedScript.name }} is not running on {{ store.selectedCamera }} — start it from the
-            AI model page, then the ROI people/vehicle counts{{ isSegregation ? '' : ' and IN/OUT totals' }} will appear here.
           </p>
         </div>
 
-        <div v-if="isPortCrane" class="gate-live">
+        <div v-if="previewing && portTitle" class="gate-live">
           <div class="gate-live-head">
-            <strong>{{ selectedScript.name }} · quay crane cycle</strong>
-            <span class="subtitle">
-              Top-down container motion: pick-up → landing, with per-container cycle time
-            </span>
+            <strong>{{ portTitle }}</strong>
+            <span class="subtitle">{{ selectedScript.name }}</span>
             <span v-if="craneLive?.mode === 'MOCK'" class="gate-live-badge">DEMO</span>
           </div>
-          <p v-if="craneLiveError" class="subtitle" style="color: var(--red)">{{ craneLiveError }}</p>
-          <template v-if="craneLive && craneLive.running">
+          <template v-if="portReport">
             <div class="gate-live-stats">
-              <div class="gate-live-stat">
+              <div v-if="isPortCrane && craneLive?.running" class="gate-live-stat">
                 <span class="gate-live-label">Crane cycle state</span>
                 <strong class="gate-live-value">{{ craneLive.state }}</strong>
               </div>
               <div class="gate-live-stat">
-                <span class="gate-live-label">Containers today</span>
-                <strong class="gate-live-value">{{ craneLive.containers_today }}</strong>
+                <span class="gate-live-label">Events (this preview)</span>
+                <strong class="gate-live-value">{{ portReport.total }}</strong>
               </div>
               <div class="gate-live-stat">
-                <span class="gate-live-label">Containers completed (this run)</span>
-                <strong class="gate-live-value in">{{ craneLive.containers_completed }}</strong>
+                <span class="gate-live-label">{{ isPortCrane ? 'Avg crane cycle time' : 'Avg truck dwell time' }}</span>
+                <strong class="gate-live-value" :style="{ color: isPortCrane ? 'var(--orange)' : 'var(--green)' }">{{ formatDurationSeconds(portReport.average_seconds) }}</strong>
               </div>
             </div>
-
-            <p v-if="craneJobsError" class="subtitle" style="color: var(--red)">{{ craneJobsError }}</p>
             <div class="gate-live-lines">
-              <div
-                v-for="job in craneJobs"
-                :key="job.id"
-                class="gate-live-line crane-job-row"
-              >
-                <span class="gate-live-line-name">
-                  <span class="crane-job-type">{{ craneJobTypeLabel(job.job_type) }}</span>
-                  <span class="subtitle">{{ job.container_id }} · {{ job.target_class }}</span>
-                </span>
-                <span class="gate-live-line-dir">
-                  <span class="subtitle">
-                    #{{ job.container_sequence }} · pick-up {{ formatTime(job.pick_up_at) }}
-                    · unloading/landing {{ formatTime(job.landing_at) }}
-                    · <strong class="in">{{ formatDurationSeconds(job.duration_seconds) }}</strong>
-                  </span>
-                </span>
+              <div v-for="row in portReport.records" :key="row.id" class="gate-live-line">
+                <span class="gate-live-line-name">{{ formatTime(row.time) }} · {{ portEventLabels[row.kind] ?? row.kind }}</span>
+                <span class="gate-live-line-dir">{{ formatDurationSeconds(row.seconds) }} · {{ row.status }}</span>
               </div>
             </div>
-            <p v-if="!craneJobs.length" class="subtitle">
-              No container cycles recorded yet — a pick-up followed by a landing will appear here
-              with its measured time.
-            </p>
+            <p v-if="!portReport.total" class="subtitle">No events in this preview.</p>
           </template>
-          <p v-else class="subtitle">
-            {{ selectedScript.name }} is not running on {{ store.selectedCamera }} — start it from the
-            AI model page, then the crane cycle will appear here.
-          </p>
+          <p v-else-if="!monitorError" class="subtitle">Loading events...</p>
         </div>
 
-        <div v-if="isPortScript" class="gate-live">
-          <div class="gate-live-head">
-            <strong>{{ selectedScript.name }} · Trunk cross-camera overview</strong>
-            <span class="subtitle">
-              Trucks in ROI + dwell time, with today and this-run totals across cameras
-            </span>
-          </div>
-          <p v-if="portOverviewError" class="subtitle" style="color: var(--red)">{{ portOverviewError }}</p>
-          <template v-if="portOverview">
-            <div class="gate-live-stats">
-              <div class="gate-live-stat">
-                <span class="gate-live-label">Trucks in ROI (all cameras)</span>
-                <strong class="gate-live-value">{{ portOverview.trucks_in_roi }}</strong>
-              </div>
-              <div class="gate-live-stat">
-                <span class="gate-live-label">Trucks today</span>
-                <strong class="gate-live-value in">{{ portOverview.trucks_today }}</strong>
-              </div>
-              <div class="gate-live-stat">
-                <span class="gate-live-label">Trucks this run</span>
-                <strong class="gate-live-value">{{ portOverview.trucks_since_start }}</strong>
-              </div>
-            </div>
-            <div v-if="portOverview.trucks.length" class="gate-live-lines">
-              <div v-for="(t, i) in portOverview.trucks" :key="t.track_id ?? i" class="gate-live-line">
-                <span class="gate-live-line-name">
-                  truck #{{ t.track_id }} · {{ t.camera }}
-                  <span class="subtitle">{{ t.vehicle_state === 'loading' ? 'loading' : (t.loaded ? 'loaded / exited' : 'in ROI (empty)') }}</span>
-                  <span class="subtitle">key {{ t.visit_key ? t.visit_key.slice(0, 8) : '…' }}</span>
-                  <span v-if="t.appearance?.enter" class="subtitle">app {{ t.appearance.enter.aspect_ratio }}:1 · {{ (t.appearance.enter.area_ratio ?? 0) * 100 | 0 }}%</span>
-                  <span v-if="t.appearance?.enter?.ocr_text_ids?.length" class="subtitle">OCR {{ t.appearance.enter.ocr_text_ids.join(', ') }}</span>
-                </span>
-                <span class="gate-live-line-dir">
-                    <span class="in">{{ t.vehicle_state === 'loading' ? 'loading proxy' : (t.loaded ? 'loaded / exited' : 'in ROI') }}</span>
-                  <span class="subtitle">
-                    in {{ t.entered_at ? formatTime(t.entered_at) : '…' }}
-                    · out {{ t.exited_at ? formatTime(t.exited_at) : '—' }}
-                    · dwell {{ formatSeconds(t.dwell_seconds) }}
-                  </span>
-                </span>
-              </div>
-            </div>
-            <p v-if="!portOverview.trucks.length" class="subtitle">
-              No truck visits recorded yet.
-            </p>
-          </template>
-          <!-- The placeholder must state the real reason: "not running" is only
-               one of them (a running model that is not being previewed loads
-               its overview on demand, so the panel can still be empty). -->
-          <p v-else-if="!isRunning" class="subtitle">
-            {{ selectedScript.name }} is not running — start it from the AI model page to see the
-            cross-camera truck + crane overview.
-          </p>
-          <p v-else class="subtitle">
-            Loading the cross-camera truck + crane overview for {{ selectedScript.name }}…
-          </p>
-        </div>
-
-        <div v-if="isPickupBayScript" class="gate-live pickup-bay-live">
+        <div v-if="previewing && isPickupBayScript" class="gate-live pickup-bay-live">
           <div class="gate-live-head">
             <strong>{{ selectedScript.name }} · pickup bay dwell</strong>
             <span class="subtitle">Vehicle-only monitoring · no student or collector identification</span>
             <span v-if="pickupBayLive?.mode === 'MOCK'" class="gate-live-badge">DEMO</span>
           </div>
-          <p v-if="pickupBayLiveError" class="subtitle" style="color: var(--red)">{{ pickupBayLiveError }}</p>
           <template v-if="pickupBayLive">
             <div class="gate-live-stats">
               <div class="gate-live-stat">
@@ -1213,7 +873,7 @@ onBeforeUnmount(() => {
             </div>
             <p v-else class="subtitle">No vehicle is currently inside the pickup-bay ROI.</p>
           </template>
-          <p v-else class="subtitle">{{ selectedScript.name }} is not running on {{ store.selectedCamera }} — start it from the AI model page.</p>
+          <p v-else-if="!monitorError" class="subtitle">Loading vehicles...</p>
         </div>
 
         <!-- Detection result rows are intentionally not rendered here. Open

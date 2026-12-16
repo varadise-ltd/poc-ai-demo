@@ -204,6 +204,7 @@ export interface DashboardDefinition {
   id: string
   title: string
   subtitle: string
+  models?: { id: string; name: string }[]
 }
 
 export interface DashboardRecord {

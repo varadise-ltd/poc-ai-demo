@@ -306,8 +306,7 @@ onMounted(loadCatalog)
     <div class="page-head">
       <div>
         <h1>Dashboards</h1>
-        <p v-if="portPage" class="subtitle">Port analytics — crane cycles and truck dwell.</p>
-        <p v-else-if="selectedDashboard" class="subtitle">Configurable analytics dashboards. Each AI model provides a dashboard template that is rendered by a shared engine.</p>
+        <p v-if="selectedDashboard" class="subtitle">Configurable analytics dashboards. Each AI model provides a dashboard template that is rendered by a shared engine.</p>
       </div>
       <span v-if="orgName && !portPage" class="pill">{{ orgName }}</span>
     </div>
@@ -336,7 +335,8 @@ onMounted(loadCatalog)
       </aside>
 
       <KeepAlive>
-        <PortMonitoring v-if="portPage" :key="portPage" :dashboard="portPage" :title="selectedDashboard.title" :cameras="cameras" />
+        <PortMonitoring v-if="portPage" :key="portPage" :dashboard="portPage" :title="selectedDashboard.title"
+          :models="selectedDashboard.models ?? []" :cameras="cameras" />
       </KeepAlive>
       <section v-if="!portPage" class="panel config-content dashboard-content">
         <div v-if="selectedDashboard" class="dash-head">

@@ -454,7 +454,7 @@ function formatEventDate(value: string | undefined): string {
   return `${parsed.getFullYear()}-${month}-${day}`
 }
 
-function alertToEvent(a: Alert): EventItem {
+export function alertToEvent(a: Alert): EventItem {
   const ok = a.severity === 'Info'
   const ts = new Date(a.timestamp).getTime()
   return {

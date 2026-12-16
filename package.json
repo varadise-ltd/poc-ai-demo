@@ -5,14 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:preview": "vite --config vite.preview.config.ts",
     "build": "vue-tsc --noEmit && vite build",
     "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
+    "chart.js": "^4.6.3",
     "vue": "^3.4.38"
   },
   "devDependencies": {
+    "@types/node": "^22.20.7",
     "@vitejs/plugin-vue": "^5.1.4",
     "typescript": "^5.5.4",
     "vite": "^5.4.8",

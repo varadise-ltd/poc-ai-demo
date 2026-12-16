@@ -29,21 +29,15 @@ const activeTab = ref<'common' | 'roi'>('common')
 const detailName = ref('')
 const detailEnabled = ref(true)
 const detailOutput = ref('')
-const detailViewRole = ref('')
 const detailParams = ref<Record<string, number | boolean>>({})
 const saving = ref(false)
 const saveError = ref('')
-
-const isPortModel = computed(() =>
-  ['port_terminal', 'port_crane', 'port_combined'].includes(script.value?.detectorType ?? ''),
-)
 
 function syncCommonFromInstance(): void {
   const inst = instance.value
   detailName.value = inst?.name ?? script.value?.name ?? ''
   detailEnabled.value = inst?.enabled !== false
   detailOutput.value = inst?.output ?? ''
-  detailViewRole.value = inst?.viewRole ?? ''
   const defaults: Record<string, number | boolean> = {}
   for (const p of script.value?.params ?? []) defaults[p.key] = p.value
   detailParams.value = { ...defaults, ...(inst?.params ?? {}) }
@@ -59,7 +53,6 @@ async function saveCommon(): Promise<void> {
       enabled: detailEnabled.value,
       output: detailOutput.value,
       params: detailParams.value,
-      viewRole: detailViewRole.value,
     })
     close()
   } catch (err) {
@@ -507,10 +500,7 @@ const isRoiCountingScript = computed(() => script.value?.isRoiCounting === true)
 // models. For the truck view this line is a visual direction reference for the
 // EMPTY -> LOADING -> LOADED workflow; the polygon ROI remains the occupancy
 // boundary used by the truck state machine.
-const isPortTruckLineScript = computed(() =>
-  script.value?.detectorType === 'port_combined' &&
-  (instance.value?.viewRole ?? '').trim().toLowerCase() !== 'crane',
-)
+const isPortTruckLineScript = computed(() => script.value?.detectorType === 'port_terminal')
 const supportsGateLines = computed(() =>
   (isCountingScript.value && !isRoiCountingScript.value) || isPortTruckLineScript.value,
 )
@@ -902,18 +892,6 @@ onBeforeUnmount(() => {
                   <option :value="true">Enabled</option>
                   <option :value="false">Disabled</option>
                 </select>
-              </div>
-              <div v-if="isPortModel" class="field full">
-                <label>Camera view role</label>
-                <select v-model="detailViewRole">
-                  <option value="">Auto (both truck &amp; crane)</option>
-                  <option value="truck">Truck view (lane ROI / dwell)</option>
-                  <option value="crane">Crane view (spreader / container)</option>
-                </select>
-                <span class="subtitle">
-                  Pin this camera to truck or crane detection; multiple cameras can
-                  cover both views and are fused by time on the live panel.
-                </span>
               </div>
             </div>
           </div>

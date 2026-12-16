@@ -4,6 +4,17 @@ A frontend demo console for the "COSMOS AI CAM POC CENTER", built with Vue 3 + T
 
 This page mirrors the UI/interactions of `ai-demo/index.html` and the business scenarios of detection scripts such as `ai-demo/1_facial.py`, rebuilt with TypeScript + Vue. All business data (cameras, AI models and their parameters/KPIs, faces, alerts, dashboard records) comes from the `poc-ai-service` backend over REST; only tab labels, layout and seed data for first paint are frontend-owned.
 
+## Local port preview (no Docker or backend)
+
+From `poc-ai-demo`, run `npm ci` on first setup, then `npm run dev:preview`.
+Open http://127.0.0.1:5192/ (use the URL printed by Vite if the port is busy).
+Stop the preview with Ctrl+C. No production build, login, database or GPU is needed.
+
+- **AI Cam Live:** choose a camera and model, then click **Preview**. Simulated events arrive every four seconds. Try **Stop Preview** and **History**.
+- **Dashboard:** compare **Truck Monitoring** and **Crane Monitoring**, or switch to **Truck - Lane B** to check model-specific charts and event history.
+
+This local-only mode uses simulated data and animated sample frames. It does not proxy requests to a backend, save configuration changes or run inference. Use the normal development setup for real services.
+
 ## Features
 
 Five tabs:
@@ -120,6 +131,29 @@ POC_LOCAL_API_BASE=http://localhost:8000 \
   `export POC_AI_DATA_DIR=./data`).
 - The backend needs a reachable PostgreSQL and exits at startup if it can't connect.
 - The R04 chat feature expects a camera named `R04` to exist in the Cameras page.
+
+### Troubleshooting: every `/api/*` request returns 502 (Bad Gateway)
+
+The nginx container renders `BACKEND_HOST` at startup (see
+`docker-entrypoint.d/05-normalize-backend-host.envsh`). nginx's `resolver` sends bare DNS
+queries and does **not** apply the `/etc/resolv.conf` search list, so the entrypoint used to
+append the container's first search domain to short hostnames. On a laptop whose host
+`resolv.conf` carries a VPN / Tailscale / corporate search domain (e.g. `search
+tailf5b74a.ts.net`), Docker copies that into the container, so `BACKEND_HOST=backend` became
+`backend.tailf5b74a.ts.net` — a name the Docker embedded DNS (127.0.0.11) does not know:
+
+```
+backend.tailf5b74a.ts.net could not be resolved (3: Host not found)   -> 502 on /api/*
+```
+
+The entrypoint now only appends a search domain when the short name is not already
+resolvable, and never when `/etc/resolv.conf` points at Docker's embedded DNS. To check a
+live container:
+
+```bash
+docker exec poc-ai-demo sh -c 'grep "set \$backend_upstream" /etc/nginx/conf.d/default.conf'
+# must print: set $backend_upstream "http://backend:8000";
+```
 
 ## Notes
 
