@@ -458,9 +458,25 @@ const monitorEvents = ref<EventItem[]>([])
 const detectionCount = ref(0)
 const monitorError = ref('')
 const portReport = ref<PortReport | null>(null)
-const isPortCrane = computed(() => selectedScript.value?.detectorType === 'port_crane')
+// 港口实时面板：truck（Port Trunk-detection）与 crane（Port Crane-detection）
+// 完全隔离，互不泄漏内容。拆分前的旧模型 port_combined 按相机实例的 view_role
+// 判定角色，确保卡车面板标题始终是 "Truck Monitoring" 且绝不出现 crane/container
+// 相关读数。
+const selectedViewRole = computed(() => selectedInstance.value?.viewRole ?? '')
+const isPortCrane = computed(() => {
+  const detector = selectedScript.value?.detectorType
+  if (detector === 'port_crane') return true
+  if (detector === 'port_combined') return selectedViewRole.value === 'crane'
+  return false
+})
+const isPortTruck = computed(() => {
+  const detector = selectedScript.value?.detectorType
+  if (detector === 'port_terminal') return true
+  if (detector === 'port_combined') return selectedViewRole.value !== 'crane'
+  return false
+})
 const portTitle = computed(() => isPortCrane.value ? 'Crane Monitoring'
-  : selectedScript.value?.detectorType === 'port_terminal' ? 'Truck Monitoring' : '')
+  : isPortTruck.value ? 'Truck Monitoring' : '')
 const craneLive = ref<CraneLiveInfo | null>(null)
 const isPickupBayScript = computed(() => selectedScript.value?.isPickupBay === true || selectedScript.value?.detectorType === 'pickup_bay')
 const pickupBayLive = ref<PickupBayLiveInfo | null>(null)
