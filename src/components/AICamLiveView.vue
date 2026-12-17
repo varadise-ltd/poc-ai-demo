@@ -268,12 +268,15 @@ async function onPreviewFrameError(): Promise<void> {
 
   // 400/401/403/404/422 will not fix themselves by retrying (bad tenant, unknown
   // camera/model, permission). 409/5xx/network/timeouts are usually transient.
+  // A dropped MJPEG connection while the worker keeps running is ALWAYS
+  // transient: the backend pump reconnects the source on its own, so keep
+  // retrying at the max backoff instead of giving up after 8 attempts.
   const permanent = [400, 401, 403, 404, 422].includes(probe.status)
   streamErrorMessage.value = probe.ok
     ? 'Stream connection dropped.'
     : `${probe.status ? `HTTP ${probe.status}: ` : ''}${probe.message}`
   streamAttempt.value += 1
-  if (permanent || streamAttempt.value >= STREAM_MAX_ATTEMPTS) {
+  if (permanent || (streamAttempt.value >= STREAM_MAX_ATTEMPTS && !probe.ok)) {
     streamGaveUp.value = true
     streamHandlingError = false
     return
@@ -299,7 +302,8 @@ const streamStatusText = computed(() => {
   if (streamGaveUp.value) return `Unable to load the stream. ${streamErrorMessage.value}`
   if (streamConnectionError.value) {
     const detail = streamErrorMessage.value ? ` (${streamErrorMessage.value})` : ''
-    return `Reconnecting to camera… attempt ${streamAttempt.value}/${STREAM_MAX_ATTEMPTS}${detail}`
+    const attempt = Math.min(streamAttempt.value, STREAM_MAX_ATTEMPTS)
+    return `Reconnecting to camera… attempt ${attempt}/${STREAM_MAX_ATTEMPTS}${detail}`
   }
   return 'Connecting to camera…'
 })
