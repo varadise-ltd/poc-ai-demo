@@ -19,6 +19,11 @@ import {
 import ResultDetailModal from './modals/ResultDetailModal.vue'
 import HistoryModal from './modals/HistoryModal.vue'
 
+const PREVIEW_LOG_TAG = '[preview-v3]'
+function previewLog(message: string, detail?: unknown): void {
+  console.info(`${PREVIEW_LOG_TAG} ${message}`, detail ?? '')
+}
+
 const isRunning = computed(() =>
   !!selectedInstance.value?.enabled && selectedScriptRun.value.status === 'running',
 )
@@ -150,6 +155,10 @@ const currentStreamUrl = computed(() => {
   )
 })
 
+watch(currentStreamUrl, (url, previous) => {
+  previewLog('img src changed', { url, previous, paused: store.previewPaused })
+})
+
 const previewRois = ref<RoiPolygon[]>([])
 const previewFrameWidth = ref(1280)
 const previewFrameHeight = ref(720)
@@ -180,8 +189,16 @@ async function loadPreviewRoi(): Promise<void> {
 
 function onPreviewFrameLoad(event: Event): void {
   const image = event.target as HTMLImageElement
+  const wasWaiting = !streamHasFrame.value || !!streamErrorMessage.value || streamConnectionError.value
   streamHasFrame.value = true
   streamConnectionError.value = false
+  if (wasWaiting) {
+    previewLog('first img frame loaded', {
+      camera: store.selectedCamera, script: store.selectedScriptId,
+      width: image.naturalWidth, height: image.naturalHeight,
+      epoch: streamEpoch.value, complete: image.complete,
+    })
+  }
   if (streamAttempt.value || streamErrorMessage.value) {
     streamAttempt.value = 0
     streamErrorMessage.value = ''
@@ -229,7 +246,13 @@ function armFirstFrameWatchdog(): void {
   firstFrameTimer = window.setTimeout(() => {
     firstFrameTimer = null
     // Connection opened but no frame arrived (stalled worker / buffering proxy).
-    if (previewing.value && !streamHasFrame.value) void onPreviewFrameError()
+    if (previewing.value && !streamHasFrame.value) {
+      previewLog('first-frame watchdog expired', {
+        camera: store.selectedCamera, script: store.selectedScriptId,
+        epoch: streamEpoch.value, url: currentStreamUrl.value,
+      })
+      void onPreviewFrameError()
+    }
   }, FIRST_FRAME_TIMEOUT_MS)
 }
 
@@ -243,6 +266,10 @@ function restartStream(): void {
   streamHasFrame.value = false
   streamConnectionError.value = false
   streamEpoch.value += 1
+  previewLog('stream restarted', {
+    camera: store.selectedCamera, script: store.selectedScriptId,
+    epoch: streamEpoch.value, running: isRunning.value,
+  })
   if (previewing.value) armFirstFrameWatchdog()
 }
 
@@ -258,7 +285,11 @@ async function onPreviewFrameError(): Promise<void> {
   streamConnectionError.value = true
   const epoch = streamEpoch.value
   const url = currentStreamUrl.value
+  previewLog('img stream error; probing', {
+    camera: store.selectedCamera, script: store.selectedScriptId, epoch, url,
+  })
   const probe = url ? await probeStream(url) : { ok: false, status: 0, message: 'No AI model selected.' }
+  previewLog('stream probe result', { epoch, probe })
   // User switched camera/model or stopped preview while probing: discard.
   if (!previewing.value || epoch !== streamEpoch.value) { streamHandlingError = false; return }
 
@@ -278,6 +309,7 @@ async function onPreviewFrameError(): Promise<void> {
     return
   }
   const delay = STREAM_RETRY_DELAYS_MS[Math.min(streamAttempt.value - 1, STREAM_RETRY_DELAYS_MS.length - 1)]
+  previewLog('stream retry scheduled', { attempt: streamAttempt.value, delay, epoch, permanent })
   streamRetryTimer = window.setTimeout(() => {
     streamRetryTimer = null
     streamHandlingError = false
@@ -286,6 +318,7 @@ async function onPreviewFrameError(): Promise<void> {
     // what caused the old black-frame reload loop.
     streamHasFrame.value = false
     streamEpoch.value += 1
+    previewLog('stream retry opening', { epoch: streamEpoch.value, attempt: streamAttempt.value })
     armFirstFrameWatchdog()
   }, delay)
 }
@@ -317,7 +350,15 @@ let pollInFlight = false
 function togglePreview(): void {
   // 仅切换预览显示，绝不启动/停止后端 AI model。后端 model 的运行状态
   // 只在 AI model 页通过 Run/Stop 改变。停止中的 model 不可预览（按钮已禁用）。
-  if (!previewing.value && !isRunning.value) return
+  previewLog('preview button clicked', {
+    camera: store.selectedCamera, script: store.selectedScriptId,
+    running: isRunning.value, active: previewing.value,
+    enabled: selectedInstance.value?.enabled,
+  })
+  if (!previewing.value && !isRunning.value) {
+    previewLog('preview refused: worker is not running')
+    return
+  }
   previewing.value = !previewing.value
   if (previewing.value) {
     restartStream()
