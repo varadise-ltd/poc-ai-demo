@@ -20,8 +20,7 @@ import ResultDetailModal from './modals/ResultDetailModal.vue'
 import HistoryModal from './modals/HistoryModal.vue'
 
 const isRunning = computed(() =>
-  !!selectedInstance.value?.enabled && selectedScriptRun.value.camera === store.selectedCamera &&
-  selectedScriptRun.value.status === 'running',
+  !!selectedInstance.value?.enabled && selectedScriptRun.value.status === 'running',
 )
 
 // 预览显示开关（纯前端）：Preview / Stop Preview 只控制是否显示预览画面，
@@ -74,18 +73,15 @@ const cameraInstances = computed(() => new Map(store.cameraAI
   .map(instance => [instance.scriptId, instance])))
 const availableScripts = computed<Script[]>(() => {
   if (selectionBusy.value || selectionError.value || !selectedCamera.value) return []
-  return displayScripts.value
+  // 只展示「当前 running」的 AI model（避免列出全部未啟動的模型）。
+  return displayScripts.value.filter(s => store.scriptRuns[s.id]?.status === 'running')
 })
 const selectedInstance = computed(() => cameraInstances.value.get(store.selectedScriptId))
 const modelBusy = ref(false)
 const modelError = ref('')
 
 function modelStatus(id: string): string {
-  const instance = cameraInstances.value.get(id)
-  if (!instance) return 'Not assigned'
-  if (!instance.enabled) return 'Disabled'
-  const run = store.scriptRuns[id]
-  return run?.camera === store.selectedCamera ? run.status : 'Assigned'
+  return store.scriptRuns[id]?.status ?? 'stopped'
 }
 
 async function prepareModel(): Promise<void> {

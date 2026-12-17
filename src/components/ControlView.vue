@@ -297,7 +297,6 @@ function openScriptDetail(id: string): void {
 }
 
 async function removeScript(s: Script): Promise<void> {
-  if (!canDeleteModels.value) return
   if (
     !window.confirm(
       `Delete the AI model "${s.name}"? It stops on every camera and its per-camera instances are removed. You can restore it afterwards from the "Deleted" list.`,
@@ -323,8 +322,6 @@ async function removeScript(s: Script): Promise<void> {
 
 const showDeleted = ref(false)
 const modelAdmin = ref(false)
-// 任何登入 user 都可軟刪除/還原 AI model（後端 configure 級別）。
-const canDeleteModels = ref(false)
 const deletedLoading = ref(false)
 
 watch(
@@ -333,12 +330,10 @@ watch(
     let active = true
     onCleanup(() => { active = false })
     modelAdmin.value = false
-    canDeleteModels.value = false
     store.showScriptDetail = false
     showDeleted.value = false
     store.deletedScripts = []
     if (!authenticated || !subject || !org) return
-    canDeleteModels.value = true
     await loadDeletedScripts()
     const allowed = await canManageModels().catch(() => false)
     if (!active || !allowed) return
@@ -348,7 +343,6 @@ watch(
 )
 
 async function toggleDeleted(): Promise<void> {
-  if (!canDeleteModels.value) return
   showDeleted.value = !showDeleted.value
   if (!showDeleted.value) return
   deletedLoading.value = true
@@ -360,7 +354,6 @@ async function toggleDeleted(): Promise<void> {
 }
 
 async function restoreScript(s: Script): Promise<void> {
-  if (!canDeleteModels.value) return
   try {
     await restoreScriptRecord(s.id)
     resetScriptFilter()
@@ -420,8 +413,8 @@ watch(
           <h2>AI model setting</h2>
           <p class="subtitle">Review AI model status, descriptions, parameters and assigned cameras.</p>
         </div>
-        <div v-if="canDeleteModels || modelAdmin" class="row-actions">
-          <button v-if="canDeleteModels" class="btn" @click="toggleDeleted">
+        <div class="row-actions">
+          <button class="btn" @click="toggleDeleted">
             Deleted ({{ store.deletedScripts.length }})
           </button>
           <button v-if="modelAdmin" class="btn primary" @click="addScript">+ Add AI model</button>
@@ -472,7 +465,7 @@ watch(
 
       <!-- Soft-deleted AI models: restoring re-adds the very same catalog entry,
            because deletion only flags the model and clears its runtime state. -->
-      <div v-if="canDeleteModels && showDeleted" class="deleted-panel">
+      <div v-if="showDeleted" class="deleted-panel">
         <div class="deleted-head">
           <h3>Deleted AI models</h3>
           <span class="subtitle">
@@ -533,7 +526,7 @@ watch(
                 {{ modelPending[s.id] ? (isRunning(s.id) ? 'Stopping…' : 'Starting…') : (isRunning(s.id) ? 'Stop all' : 'Run all') }}
               </button>
               <button v-if="modelAdmin" class="btn" @click="openScriptDetail(s.id)">Detail</button>
-              <button v-if="canDeleteModels" class="btn" @click="removeScript(s)">Delete</button>
+              <button class="btn" @click="removeScript(s)">Delete</button>
             </div>
           </div>
           <div v-if="controlExpanded[s.id]" class="camera-script-sub">
