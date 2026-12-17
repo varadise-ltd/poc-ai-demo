@@ -1206,6 +1206,12 @@ function toScript(r: ScriptRecord): Script {
   }
 }
 
+function modelPriority(script: Script): number {
+  if (script.id === 'port') return 0
+  if (script.id === 'port_crane') return 1
+  return 2
+}
+
 /**
  * AI model 目录。``organization`` = Filter 的 Organization（org_id，与
  * X-Organization-Id 指向同一组织）；``camera`` = camera ↔ AI model 关系过滤
@@ -1230,7 +1236,7 @@ export async function listScripts(
   // redirect_slashes 307 构成死循环 → NetworkError。带斜杠可直达后端 200。
   const res = await request(`${BASE_URL}/api/scripts/${qs ? `?${qs}` : ''}`)
   const data = await handle<ScriptRecord[]>(res)
-  const scripts = data.map(toScript)
+  const scripts = data.map(toScript).sort((left, right) => modelPriority(left) - modelPriority(right))
   const runs: Record<string, ScriptRun> = {}
   for (const r of data) {
     runs[r.id] = {

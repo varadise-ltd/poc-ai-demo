@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { countHistoryEvents, fetchTenantAsset, getCraneLive, getGateLive, getPickupBayLive, getPortMonitoring, getRoi, isNormalizedRoiPoints, listHistoryEvents, listOrganizations, portEventLabels, probeStream, snapshotUrl, streamUrl } from '../api'
+import { countHistoryEvents, fetchTenantAsset, getCraneLive, getGateLive, getPickupBayLive, getPortMonitoring, getRoi, isNormalizedRoiPoints, listHistoryEvents, listOrganizations, portEventLabels, probeStream, runScriptCamera, snapshotUrl, streamUrl } from '../api'
 import type { CraneLiveInfo, GateLiveInfo, PickupBayLiveInfo, PortReport, RoiPolygon } from '../api'
 import type { Camera, EventItem, Script } from '../types'
 import { formatDisplayConfidence } from '../confidence'
 import {
+  addStreamCamera,
   alertToEvent,
   loadCameraAI,
   loadCameras,
@@ -13,14 +14,13 @@ import {
   selectedScript,
   selectedScriptRun,
   store,
+  updateCameraAIRecord,
 } from '../store'
 import ResultDetailModal from './modals/ResultDetailModal.vue'
 import HistoryModal from './modals/HistoryModal.vue'
 
-// 后端 AI model 的真实运行状态：由 AI model 页的 Run/Stop 控制。
 const isRunning = computed(() =>
-  !selectionBusy.value && !selectionError.value &&
-  availableScripts.value.some((script) => script.id === store.selectedScriptId) &&
+  !!selectedInstance.value?.enabled && selectedScriptRun.value.camera === store.selectedCamera &&
   selectedScriptRun.value.status === 'running',
 )
 
@@ -68,15 +68,48 @@ const filteredScripts = ref<Script[] | null>(null)
 const displayCameras = computed(() => filteredCameras.value ?? store.cameras)
 const displayScripts = computed(() => filteredScripts.value ?? store.scripts)
 
-// 只有后端真正「已启用且可启用」的 AI model 才能被选择：即该摄像机存在一条
-// enabled 的 camera×AI-model 关联（camera_ai 表），否则 Run 会被后端 409 拒绝。
-const cameraModelIds = computed(
-  () => new Set(store.cameraAI.filter((a) => a.camera === store.selectedCamera && a.enabled).map((a) => a.scriptId)),
-)
+const selectedCamera = computed(() => displayCameras.value.find(camera => camera.name === store.selectedCamera))
+const cameraInstances = computed(() => new Map(store.cameraAI
+  .filter(instance => instance.camera === store.selectedCamera || instance.camera === selectedCamera.value?.id)
+  .map(instance => [instance.scriptId, instance])))
 const availableScripts = computed<Script[]>(() => {
-  if (selectionBusy.value || selectionError.value || !store.selectedCamera) return []
-  return displayScripts.value.filter((s) => cameraModelIds.value.has(s.id))
+  if (selectionBusy.value || selectionError.value || !selectedCamera.value) return []
+  return displayScripts.value
 })
+const selectedInstance = computed(() => cameraInstances.value.get(store.selectedScriptId))
+const modelBusy = ref(false)
+const modelError = ref('')
+
+function modelStatus(id: string): string {
+  const instance = cameraInstances.value.get(id)
+  if (!instance) return 'Not assigned'
+  if (!instance.enabled) return 'Disabled'
+  const run = store.scriptRuns[id]
+  return run?.camera === store.selectedCamera ? run.status : 'Assigned'
+}
+
+async function prepareModel(): Promise<void> {
+  const camera = selectedCamera.value
+  const scriptId = store.selectedScriptId
+  const instance = selectedInstance.value
+  if (!camera || !scriptId || modelBusy.value || isRunning.value) return
+  modelBusy.value = true
+  modelError.value = ''
+  try {
+    if (!instance) await addStreamCamera(scriptId, camera.id)
+    else if (!instance.enabled) await updateCameraAIRecord(instance.iid, { enabled: true })
+    else await runScriptCamera(scriptId, camera.id)
+    if (selectedCamera.value?.id === camera.id && scriptId === store.selectedScriptId && selectedInstance.value?.enabled) {
+      await refreshSelectedScriptRun()
+    }
+  } catch (reason) {
+    if (selectedCamera.value?.id === camera.id && scriptId === store.selectedScriptId) {
+      modelError.value = reason instanceof Error ? reason.message : String(reason)
+    }
+  } finally {
+    modelBusy.value = false
+  }
+}
 
 watch(() => store.activeOrgId, () => {
   filteredCameras.value = null
@@ -92,17 +125,19 @@ function syncSelectedCamera(): void {
   }
 }
 
-// 选中的 AI model 必须属于当前摄像机，否则自动切到第一个可用项。
 function syncSelectedModel(): void {
   if (selectionBusy.value) return
-  const ids = availableScripts.value.map((s) => s.id)
-  if (!ids.includes(store.selectedScriptId)) {
-    store.selectedScriptId = ids[0] ?? ''
-  }
+  const models = availableScripts.value
+  const current = models.find(model => model.id === store.selectedScriptId)
+  if (current && cameraInstances.value.get(current.id)?.enabled) return
+  const enabled = models.find(model => cameraInstances.value.get(model.id)?.enabled)
+  store.selectedScriptId = (enabled ?? current ?? models[0])?.id ?? ''
 }
 
 watch(displayCameras, syncSelectedCamera)
-watch(availableScripts, syncSelectedModel)
+watch(availableScripts, models => {
+  if (!models.some(model => model.id === store.selectedScriptId)) syncSelectedModel()
+})
 
 // 预览画面 URL：运行中显示 MJPEG 流；暂停时用快照冻结画面
 const currentStreamUrl = computed(() => {
@@ -326,6 +361,7 @@ async function pollTick(): Promise<void> {
 }
 
 async function pollTickInternal(): Promise<void> {
+  if (!selectedInstance.value?.enabled || modelBusy.value) return
   await refreshSelectedScriptRun()
   const session = previewStart
   if (!session || !isRunning.value) return
@@ -500,10 +536,10 @@ const crossLineHint = computed(() => {
 
 watch([() => store.selectedCamera, () => store.selectedScriptId, () => store.activeOrgId, () => store.activeProjectName], () => {
   previewing.value = false
-  if (store.activeTab === 'demo' && !selectionBusy.value) void refreshSelectedScriptRun()
+  modelError.value = ''
+  if (store.activeTab === 'demo' && !selectionBusy.value && selectedInstance.value?.enabled) void refreshSelectedScriptRun()
 })
 
-// 切换摄像机后，下拉里只剩该摄像机可用（已启用）的 AI model。
 watch(() => store.selectedCamera, () => syncSelectedModel())
 watch([() => store.selectedCamera, () => store.selectedScriptId], () => void loadPreviewRoi())
 
@@ -588,7 +624,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="field">
         <label for="live-camera">2 · Select camera</label>
-        <select id="live-camera" v-model="store.selectedCamera" :disabled="selectionBusy || !!selectionError || !displayCameras.length" :title="store.selectedCamera">
+        <select id="live-camera" v-model="store.selectedCamera" :disabled="selectionBusy || modelBusy || !!selectionError || !displayCameras.length" :title="store.selectedCamera">
           <option v-if="selectionBusy" :value="store.selectedCamera">Loading cameras...</option>
           <option v-else-if="selectionError" :value="store.selectedCamera">Unable to load cameras</option>
           <option v-else-if="!displayCameras.length" value="">No cameras available</option>
@@ -599,12 +635,12 @@ onBeforeUnmount(() => {
       </div>
       <div class="field">
         <label for="live-model">3 · Select AI model</label>
-        <select id="live-model" v-model="store.selectedScriptId" :disabled="selectionBusy || !availableScripts.length" :title="selectedScript.name" aria-describedby="live-selection-hint">
+        <select id="live-model" v-model="store.selectedScriptId" :disabled="modelBusy || !availableScripts.length" :title="selectedScript.name" aria-describedby="live-selection-hint">
           <option v-if="selectionBusy" :value="store.selectedScriptId">Loading AI models...</option>
           <option v-else-if="selectionError" value="">Unable to load AI models</option>
-          <option v-else-if="!availableScripts.length" value="">No enabled AI models</option>
+          <option v-else-if="!availableScripts.length" value="">No AI models available</option>
           <option v-for="s in availableScripts" :key="s.id" :value="s.id">
-            {{ s.name }} · {{ store.scriptRuns[s.id]?.status ?? 'stopped' }}
+            {{ s.name }} · {{ modelStatus(s.id) }}
           </option>
         </select>
       </div>
@@ -612,19 +648,19 @@ onBeforeUnmount(() => {
         <span v-if="selectionBusy" class="subtitle">Loading cameras and AI models...</span>
         <span v-else-if="selectionError" class="field-hint">Unable to load camera or AI model lists: {{ selectionError }}</span>
         <span v-else-if="!displayCameras.length" class="field-hint">No cameras available.</span>
-        <span v-else-if="!availableScripts.length" class="field-hint">
-          No AI model is enabled on {{ store.selectedCamera }} — assign one in the Camera page.
-        </span>
-        <span v-else-if="!isRunning" class="field-hint">
-          This AI model is stopped — start it on the AI model page to preview.
-        </span>
+        <span v-else-if="modelError" class="field-hint" role="alert">{{ modelError }}</span>
+        <span v-else-if="!availableScripts.length" class="field-hint">No AI models available.</span>
+        <span v-else-if="!isRunning" class="subtitle">{{ modelStatus(store.selectedScriptId) }} · {{ store.selectedCamera }}</span>
       </div>
       <div class="stream-state">
+        <button v-if="availableScripts.length && !isRunning" class="btn primary" :disabled="modelBusy" @click="prepareModel">
+          {{ modelBusy ? 'Working…' : !selectedInstance ? 'Assign' : !selectedInstance.enabled ? 'Enable' : 'Run' }}
+        </button>
         <button
+          v-else
           class="btn"
           :class="previewing ? 'dark' : 'primary'"
           :disabled="!isRunning"
-          :title="!isRunning ? 'This AI model is stopped — start it on the AI model page first' : ''"
           @click="togglePreview"
         >
           {{ previewing ? 'Stop Preview' : 'Preview' }}
@@ -707,7 +743,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-else class="video-placeholder">
-            <span v-if="!isRunning">This AI model is stopped — start it on the AI model page, then click “Preview”.</span>
+            <span v-if="!isRunning">No active preview</span>
             <span v-else>Click “Preview” to view the AI-detected stream.</span>
           </div>
           <span class="video-caption">{{ selectedCameraLabel }}</span>
