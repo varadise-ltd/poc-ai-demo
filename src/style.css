@@ -1028,6 +1028,23 @@ input[type='range'].param-range::-moz-range-thumb {
   padding-right: 0;
 }
 
+.monitor-record {
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.monitor-record:hover,
+.monitor-record:focus-visible {
+  background: #fffaf6;
+  outline: none;
+}
+
 .stat-row {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -1165,6 +1182,14 @@ input[type='range'].param-range::-moz-range-thumb {
 
 .pickup-bay-overdue {
   color: #cc4444;
+}
+
+/* Realtime monitoring detection record rows (clickable → Result detail). */
+.monitor-records .gate-live-line-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Quay crane cycle job list: pick-up → landing with per-container cycle time. */

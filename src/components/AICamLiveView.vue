@@ -226,7 +226,11 @@ function onPreviewFrameLoad(event: Event): void {
 // on errors that will not fix themselves and show the reason + a Retry button.
 // ---------------------------------------------------------------------------
 const STREAM_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000]
+// Keep retrying transient MJPEG/proxy failures while Preview is active. Only
+// permanent HTTP errors stop the stream; a dropped connection must recover.
 const STREAM_MAX_ATTEMPTS = 8
+// Transient network/proxy errors must never permanently end an active preview.
+// Only an explicit Stop Preview or an authorization/not-found error stops it.
 const FIRST_FRAME_TIMEOUT_MS = 15000
 
 const streamAttempt = ref(0)
@@ -303,7 +307,7 @@ async function onPreviewFrameError(): Promise<void> {
     ? 'Stream connection dropped.'
     : `${probe.status ? `HTTP ${probe.status}: ` : ''}${probe.message}`
   streamAttempt.value += 1
-  if (permanent || (streamAttempt.value >= STREAM_MAX_ATTEMPTS && !probe.ok)) {
+  if (permanent) {
     streamGaveUp.value = true
     streamHandlingError = false
     return
@@ -331,8 +335,7 @@ const streamStatusText = computed(() => {
   if (streamGaveUp.value) return `Unable to load the stream. ${streamErrorMessage.value}`
   if (streamConnectionError.value) {
     const detail = streamErrorMessage.value ? ` (${streamErrorMessage.value})` : ''
-    const attempt = Math.min(streamAttempt.value, STREAM_MAX_ATTEMPTS)
-    return `Reconnecting to camera… attempt ${attempt}/${STREAM_MAX_ATTEMPTS}${detail}`
+    return `Reconnecting to camera… attempt ${Math.min(streamAttempt.value, STREAM_MAX_ATTEMPTS)}${detail}`
   }
   return 'Connecting to camera…'
 })
@@ -413,12 +416,17 @@ async function pollTickInternal(): Promise<void> {
   const start = session.toISOString()
   const filters = { scriptId, cameraId, start }
   const tasks: Promise<void>[] = [
-    listHistoryEvents({ ...filters, limit: OVERLAY_EVENT_LIMIT }).then(async rows => {
+    // Realtime monitoring and the danmaku overlay share this exact session
+    // window. Historical rows remain available through the History dialog.
+    listHistoryEvents({ ...filters, limit: MONITOR_EVENT_LIMIT }).then(async rows => {
       if (session !== previewStart) return
       monitorEvents.value = rows.map(alertToEvent).filter(event =>
-        event.camera === camera && (event.timestamp ?? 0) >= session.getTime())
+        // The backend already filters by canonical camera_id. Do not compare
+        // projected display names here: legacy camera rows may expose a name
+        // or UUID and valid events would otherwise disappear.
+        (event.timestamp ?? 0) >= session.getTime())
       if (portTitle.value) return
-      const total = rows.length < OVERLAY_EVENT_LIMIT ? monitorEvents.value.length : await countHistoryEvents(filters)
+      const total = await countHistoryEvents(filters)
       if (session === previewStart) detectionCount.value = total
     }),
   ]
@@ -475,6 +483,12 @@ function stopPolling(): void {
     pollTimer = null
   }
   previewStart = null
+  monitorEvents.value = []
+  detectionCount.value = 0
+  gateLive.value = null
+  craneLive.value = null
+  portReport.value = null
+  pickupBayLive.value = null
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +570,9 @@ function feedKey(e: EventItem): string {
 // 避免长文本遮挡整个视频区域）。点击任意一条仍可打开 Result detail。
 const OVERLAY_EVENT_LIMIT = 5
 const overlayEvents = computed<EventItem[]>(() => monitorEvents.value.slice(0, OVERLAY_EVENT_LIMIT))
+// The list is a bounded recent view of this preview session. Detections is the
+// full count from /api/alerts/count, not merely the number of rendered rows.
+const MONITOR_EVENT_LIMIT = 100
 
 // ---------------------------------------------------------------------------
 // 实时事件：直接逐条展示（不再按 5 分钟聚合）。点击任意一行打开 Result detail。
@@ -969,8 +986,27 @@ onBeforeUnmount(() => {
           <p v-else-if="!monitorError" class="subtitle">Loading vehicles...</p>
         </div>
 
-        <!-- Detection result rows are intentionally not rendered here. Open
-             History and click Search to query the durable results. -->
+        <!-- Only this Preview → Stop Preview session is shown here. History
+             queries the same durable events independently by date range. -->
+        <div v-if="previewing && monitorEvents.length" class="gate-live-lines monitor-records events-list">
+          <button
+            v-for="e in monitorEvents"
+            :key="feedKey(e)"
+            type="button"
+            class="gate-live-line monitor-record"
+            @click="openEventDetail(e)"
+          >
+            <span class="gate-live-line-name">
+              <span>{{ e.time }} · {{ e.name }}</span>
+              <span class="subtitle">{{ e.camera }}</span>
+            </span>
+            <span class="gate-live-line-dir">
+              <span v-if="e.confidence" class="in">{{ e.confidence }}</span>
+              <span class="subtitle">{{ e.ok ? 'Detected' : 'Needs review' }}</span>
+            </span>
+          </button>
+        </div>
+        <p v-else-if="previewing && !monitorError" class="subtitle">No detection events in this preview.</p>
       </section>
     </div>
 
