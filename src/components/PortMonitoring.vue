@@ -228,6 +228,23 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closePicker))
           <b>{{ analytics.trucks_per_day?.toFixed(1) ?? '—' }}</b>
           <small>{{ analytics.entries }} visits · {{ analytics.days }} {{ analytics.days === 1 ? 'day' : 'days' }}</small>
         </div>
+        <template v-else>
+          <div>
+            <strong>Loading cycles</strong>
+            <b>{{ analytics.loading_cycles ?? 0 }}</b>
+            <small>Container placed on trailer</small>
+          </div>
+          <div>
+            <strong>Unloading cycles</strong>
+            <b>{{ analytics.unloading_cycles ?? 0 }}</b>
+            <small>Container placed down</small>
+          </div>
+          <div>
+            <strong>Hatch operations</strong>
+            <b>{{ analytics.hatch_operations ?? 0 }}</b>
+            <small>Hatch-cover handling</small>
+          </div>
+        </template>
         <div class="average" :class="{ truck: isTruck }">
           <strong>{{ isTruck ? 'Avg truck dwell time' : 'Avg crane cycle time' }}</strong>
           <b>{{ duration(analytics.average_seconds) }}</b>
@@ -264,7 +281,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closePicker))
         <div class="port-session-details">
           <div class="chart-head"><h3>{{ detailTitle }}</h3><button class="drill" @click="sessionDialog?.close()">Close</button></div>
           <div v-for="row in detailSessions.slice((detailPage - 1) * pageSize, detailPage * pageSize)" :key="row.id" class="session">
-            <strong>{{ row.camera }}</strong><b>{{ duration(row.seconds) }}</b>
+            <strong>{{ row.camera }}<template v-if="!isTruck && row.job_type"> · {{ portEventLabels[row.job_type] ?? row.job_type }}</template></strong><b>{{ duration(row.seconds) }}</b>
             <small>{{ isTruck ? 'Entry' : 'Loading start' }}: {{ dayFormat.format(new Date(row.start)) }} {{ timeFormat.format(new Date(row.start)) }}</small>
             <small>{{ isTruck ? 'Exit' : 'Loading end' }}: {{ dayFormat.format(new Date(row.end)) }} {{ timeFormat.format(new Date(row.end)) }}</small>
           </div>

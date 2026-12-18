@@ -732,6 +732,7 @@ export async function queryDashboard(
 
 export const portEventLabels: Record<string, string> = {
   LOAD: 'Loading', DISCHARGE: 'Unloading', IDLE: 'Idle gap', HATCH: 'Hatch',
+  PICK_UP: 'Pick-up', LANDING: 'Landing', HATCH_END: 'Hatch end',
   IN_EMPTY: 'In · Empty', IN_LOADED: 'In · Loaded', IN: 'In', LOADED: 'Loaded', OUT: 'Out',
 }
 
@@ -760,6 +761,7 @@ export interface PortSession {
   start: string
   end: string
   seconds: number
+  job_type?: string
 }
 
 export interface PortAnalytics {
@@ -768,6 +770,10 @@ export interface PortAnalytics {
   trucks_per_day: number | null
   days: number
   sessions: PortSession[]
+  loading_cycles?: number | null
+  unloading_cycles?: number | null
+  hatch_operations?: number | null
+  total_cycles?: number | null
 }
 
 type PortFilters = { scriptId: string; start: string; end: string; cameraIds?: string[]; cameraId?: string }
