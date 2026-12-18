@@ -1441,8 +1441,23 @@ export async function listHistoryEvents(filters: {
   if (filters.end) q.set('end', filters.end)
   if (filters.limit) q.set('limit', String(filters.limit))
   if (filters.offset) q.set('offset', String(filters.offset))
-  const res = await request(`${BASE_URL}/api/alerts?${q.toString()}`)
-  return handle<Alert[]>(res)
+  const url = `${BASE_URL}/api/alerts?${q.toString()}`
+  console.info('[preview-v3] realtime alert request', {
+    scriptId: filters.scriptId ?? null,
+    cameraId: filters.cameraId ?? null,
+    start: filters.start ?? null,
+    end: filters.end ?? null,
+    limit: filters.limit ?? null,
+    url,
+  })
+  const res = await request(url)
+  const alerts = await handle<Alert[]>(res)
+  console.info('[preview-v3] realtime alert response', {
+    status: res.status,
+    count: alerts.length,
+    eventIds: alerts.slice(0, 10).map((alert) => alert.event_id),
+  })
+  return alerts
 }
 
 /**

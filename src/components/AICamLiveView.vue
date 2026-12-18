@@ -363,6 +363,12 @@ function togglePreview(): void {
     return
   }
   previewing.value = !previewing.value
+  previewLog('preview state changed', {
+    active: previewing.value,
+    sessionStart: previewing.value ? new Date().toISOString() : null,
+    camera: store.selectedCamera,
+    script: store.selectedScriptId,
+  })
   if (previewing.value) {
     restartStream()
     void loadPreviewRoi()
@@ -414,19 +420,27 @@ async function pollTickInternal(): Promise<void> {
   if (!cameraId) return
   const scriptId = store.selectedScriptId
   const start = session.toISOString()
+  // Realtime monitoring is intentionally session-scoped. HistoryModal uses
+  // its own date-range query and never shares this state.
   const filters = { scriptId, cameraId, start }
   const tasks: Promise<void>[] = [
     // Realtime monitoring and the danmaku overlay share this exact session
     // window. Historical rows remain available through the History dialog.
-    listHistoryEvents({ ...filters, limit: MONITOR_EVENT_LIMIT }).then(async rows => {
+    listHistoryEvents({ scriptId, cameraId, start, limit: MONITOR_EVENT_LIMIT }).then(async rows => {
       if (session !== previewStart) return
       monitorEvents.value = rows.map(alertToEvent).filter(event =>
         // The backend already filters by canonical camera_id. Do not compare
         // projected display names here: legacy camera rows may expose a name
         // or UUID and valid events would otherwise disappear.
         (event.timestamp ?? 0) >= session.getTime())
+      previewLog('realtime events loaded', {
+        camera, cameraId, scriptId, sessionStart: start,
+        returned: rows.length,
+        displayed: monitorEvents.value.length,
+        eventIds: rows.slice(0, 10).map(row => row.event_id),
+      })
       if (portTitle.value) return
-      const total = await countHistoryEvents(filters)
+      const total = await countHistoryEvents({ scriptId, cameraId, start })
       if (session === previewStart) detectionCount.value = total
     }),
   ]
@@ -452,6 +466,11 @@ async function pollTickInternal(): Promise<void> {
   if (session !== previewStart) return
   const failed = results.find(result => result.status === 'rejected')
   monitorError.value = failed ? String(failed.reason) : ''
+  previewLog('realtime poll completed', {
+    camera, scriptId, displayed: monitorEvents.value.length,
+    portRecords: portReport.value?.records?.length ?? 0,
+    error: monitorError.value || null,
+  })
 }
 
 function restartPollTimer(): void {
