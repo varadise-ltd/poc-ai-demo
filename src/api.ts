@@ -782,7 +782,10 @@ function portParams(filters: PortFilters) {
 export async function queryPortAnalytics(dashboard: 'crane' | 'truck', filters: PortFilters) {
   const params = portParams(filters)
   params.set('analytics', 'true')
-  const result = await handle<PortAnalytics>(await request(`${BASE_URL}/api/dashboard/${dashboard}/query?${params}`))
+  const url = `${BASE_URL}/api/dashboard/${dashboard}/query?${params}`
+  console.info('[crane-dashboard] query analytics request', { dashboard, filters, url })
+  const result = await handle<PortAnalytics>(await request(url))
+  console.info('[crane-dashboard] query analytics response', { dashboard, sessions: result.sessions?.length ?? 0, averageSeconds: result.average_seconds })
   if (!Array.isArray(result.sessions)) throw new Error('Port analytics unavailable. Check the dashboard service version.')
   return result
 }
@@ -793,7 +796,11 @@ export async function queryPortDashboard(
   const params = portParams(filters)
   params.set('limit', String(limit))
   params.set('offset', String(offset))
-  return handle<PortReport>(await request(`${BASE_URL}/api/dashboard/${dashboard}/query?${params}`))
+  const url = `${BASE_URL}/api/dashboard/${dashboard}/query?${params}`
+  console.info('[crane-dashboard] query page request', { dashboard, filters, limit, offset, url })
+  const result = await handle<PortReport>(await request(url))
+  console.info('[crane-dashboard] query page response', { dashboard, total: result.total, records: result.records?.length ?? 0 })
+  return result
 }
 
 interface FaceRecord {

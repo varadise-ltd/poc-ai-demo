@@ -90,13 +90,29 @@ async function load(nextPage: number) {
   historyLoading.value = true
   historyError.value = ''
   try {
+    console.info('[crane-dashboard] history request', {
+      dashboard: props.dashboard,
+      scriptId: scriptId.value,
+      filters: applied.value,
+      limit: pageSize,
+      offset: (nextPage - 1) * pageSize,
+    })
     report.value = await queryPortDashboard(props.dashboard, applied.value, pageSize, (nextPage - 1) * pageSize)
+    console.info('[crane-dashboard] history response', {
+      total: report.value.total,
+      records: report.value.records.length,
+    })
     page.value = nextPage
   } catch (reason) {
     historyError.value = reason instanceof Error ? reason.message : 'Could not load event history.'
   } finally {
     historyLoading.value = false
   }
+}
+
+async function loadCraneHistoryAfterSearch(): Promise<void> {
+  if (props.dashboard !== 'crane') return
+  await load(1)
 }
 
 function toggleHistory() {
@@ -117,9 +133,27 @@ async function search() {
   report.value = null
   applied.value = period()
   try {
+    console.info('[crane-dashboard] analytics request', {
+      dashboard: props.dashboard,
+      scriptId: scriptId.value,
+      filters: applied.value,
+    })
     analytics.value = await queryPortAnalytics(props.dashboard, applied.value)
-    if (historyOpen.value) void load(1)
+    console.info('[crane-dashboard] analytics response', {
+      sessions: analytics.value.sessions.length,
+      averageSeconds: analytics.value.average_seconds,
+    })
+    // Crane Monitoring's table is the visible result area for the selected
+    // range. Load it on every Search, not only after the user expands the
+    // optional Event history section.
+    void loadCraneHistoryAfterSearch()
   } catch (reason) {
+    console.error('[crane-dashboard] analytics request failed', {
+      dashboard: props.dashboard,
+      scriptId: scriptId.value,
+      filters: applied.value,
+      error: reason instanceof Error ? reason.message : String(reason),
+    })
     error.value = reason instanceof Error ? reason.message : 'Could not load monitoring records.'
     analytics.value = null
   } finally {
@@ -241,8 +275,8 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closePicker))
           </div>
         </div>
       </dialog>
-      <button class="history" :aria-expanded="historyOpen" @click="toggleHistory">Event history</button>
-      <template v-if="historyOpen">
+      <button v-if="isTruck" class="history" :aria-expanded="historyOpen" @click="toggleHistory">Event history</button>
+      <template v-if="isTruck ? historyOpen : true">
       <p v-if="historyError" class="form-error" role="alert">{{ historyError }}</p>
       <p v-else-if="historyLoading" class="dash-empty" role="status">Loading history...</p>
       <template v-else-if="report">
