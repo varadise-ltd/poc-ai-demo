@@ -19,6 +19,10 @@ function draw() {
   const days = data.map(point => new Date(point.x).toDateString())
   const first = new Date(data[0].x)
   const last = new Date(data[data.length - 1].x)
+  // A single visit has identical min/max timestamps; pad the axis so the
+  // point remains visible and interactive.
+  const axisStart = data.length === 1 ? data[0].x - 30 * 60 * 1000 : first.getTime()
+  const axisEnd = data.length === 1 ? data[0].x + 30 * 60 * 1000 : last.getTime()
   const singleDay = first.toDateString() === last.toDateString()
   const ticks: number[] = []
   first.setHours(0, 0, 0, 0)
@@ -43,7 +47,7 @@ function draw() {
       onHover: (_, hits, current) => { current.canvas.style.cursor = hits.length ? 'pointer' : 'default' },
       scales: {
         x: {
-          type: 'linear', min: first.getTime(), max: last.getTime(),
+          type: 'linear', min: axisStart, max: axisEnd,
           afterBuildTicks(scale) {
             scale.ticks = singleDay ? [0, 4, 8, 12, 16, 20].map(hour => ({ value: new Date(first).setHours(hour) })) : ticks.map(value => ({ value }))
           },

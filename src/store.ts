@@ -368,6 +368,13 @@ export async function loadScriptCameraRuns(scriptId: string): Promise<void> {
     // the rows, otherwise an older stopped/running response can overwrite a
     // later Run/Stop result.
     if (cameraRunRequestGeneration[scriptId] !== generation) return
+    // The API response is authoritative. Remove cached rows that are no longer
+    // assigned instead of merging the response into the old cache; otherwise a
+    // removed camera can reappear with its previous Run/Stop state.
+    const prefix = `${scriptId}::`
+    for (const key of Object.keys(store.cameraRuns)) {
+      if (key.startsWith(prefix)) delete store.cameraRuns[key]
+    }
     for (const run of runs) store.cameraRuns[cameraRunKey(scriptId, run.camera)] = run
   } catch {
     // Keep previously known state; the row falls back to camera connectivity.
@@ -578,8 +585,10 @@ export async function addStreamCamera(scriptId: string, cam: string): Promise<vo
  */
 export async function removeStreamCamera(scriptId: string, cam: string): Promise<void> {
   await api.unassignScriptCamera(scriptId, cam)
+  await Promise.all([loadScripts(), loadCameraAI(), loadScriptCameraRuns(scriptId)])
+  // Keep this explicit as a final guard for an in-flight polling response from
+  // an older generation. The backend has already removed the durable relation.
   delete store.cameraRuns[cameraRunKey(scriptId, cam)]
-  await Promise.all([loadScripts(), loadCameraAI()])
 }
 
 // ---------------------------------------------------------------------------

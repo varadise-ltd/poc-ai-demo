@@ -76,10 +76,11 @@ const selectedCamera = computed(() => displayCameras.value.find(camera => camera
 const cameraInstances = computed(() => new Map(store.cameraAI
   .filter(instance => instance.camera === store.selectedCamera || instance.camera === selectedCamera.value?.id)
   .map(instance => [instance.scriptId, instance])))
-const availableScripts = computed<Script[]>(() => {
+const selectableScripts = computed<Script[]>(() => {
   if (selectionBusy.value || selectionError.value || !selectedCamera.value) return []
-  // 只展示「当前 running」的 AI model（避免列出全部未啟動的模型）。
-  return displayScripts.value.filter(s => store.scriptRuns[s.id]?.status === 'running')
+  // The model selector must include assigned, stopped, disabled and unassigned
+  // models. Otherwise the user cannot reach Assign/Enable/Run for a valid model.
+  return displayScripts.value
 })
 const selectedInstance = computed(() => cameraInstances.value.get(store.selectedScriptId))
 const modelBusy = ref(false)
@@ -92,6 +93,8 @@ function modelStatus(id: string): string {
 async function prepareModel(): Promise<void> {
   const camera = selectedCamera.value
   const scriptId = store.selectedScriptId
+  const projectId = store.projectId
+  const orgId = store.activeOrgId
   const instance = selectedInstance.value
   if (!camera || !scriptId || modelBusy.value || isRunning.value) return
   modelBusy.value = true
@@ -100,11 +103,11 @@ async function prepareModel(): Promise<void> {
     if (!instance) await addStreamCamera(scriptId, camera.id)
     else if (!instance.enabled) await updateCameraAIRecord(instance.iid, { enabled: true })
     else await runScriptCamera(scriptId, camera.id)
-    if (selectedCamera.value?.id === camera.id && scriptId === store.selectedScriptId && selectedInstance.value?.enabled) {
+    if (selectedCamera.value?.id === camera.id && scriptId === store.selectedScriptId && projectId === store.projectId && orgId === store.activeOrgId && selectedInstance.value?.enabled) {
       await refreshSelectedScriptRun()
     }
   } catch (reason) {
-    if (selectedCamera.value?.id === camera.id && scriptId === store.selectedScriptId) {
+    if (selectedCamera.value?.id === camera.id && scriptId === store.selectedScriptId && projectId === store.projectId && orgId === store.activeOrgId) {
       modelError.value = reason instanceof Error ? reason.message : String(reason)
     }
   } finally {
@@ -128,15 +131,15 @@ function syncSelectedCamera(): void {
 
 function syncSelectedModel(): void {
   if (selectionBusy.value) return
-  const models = availableScripts.value
+  const models = selectableScripts.value
   const current = models.find(model => model.id === store.selectedScriptId)
-  if (current && cameraInstances.value.get(current.id)?.enabled) return
+  const running = models.find(model => store.scriptRuns[model.id]?.status === 'running' && cameraInstances.value.has(model.id))
   const enabled = models.find(model => cameraInstances.value.get(model.id)?.enabled)
-  store.selectedScriptId = (enabled ?? current ?? models[0])?.id ?? ''
+  store.selectedScriptId = (running ?? enabled ?? current ?? models[0])?.id ?? ''
 }
 
 watch(displayCameras, syncSelectedCamera)
-watch(availableScripts, models => {
+watch(selectableScripts, models => {
   if (!models.some(model => model.id === store.selectedScriptId)) syncSelectedModel()
 })
 
@@ -175,14 +178,22 @@ const previewRoisPixel = computed<RoiPolygon[]>(() =>
 )
 
 async function loadPreviewRoi(): Promise<void> {
-  if (!store.selectedScriptId || !store.selectedCamera) {
+  const scriptId = store.selectedScriptId
+  const camera = store.selectedCamera
+  const projectId = store.projectId
+  const orgId = store.activeOrgId
+  if (!scriptId || !camera) {
     previewRois.value = []
     return
   }
   try {
-    const roi = await getRoi(store.selectedScriptId, store.selectedCamera)
+    const roi = await getRoi(scriptId, camera)
+    if (scriptId !== store.selectedScriptId || camera !== store.selectedCamera || projectId !== store.projectId || orgId !== store.activeOrgId) return
     previewRois.value = roi.rois.filter((polygon) => polygon.points.length >= 3)
   } catch {
+    // A request for the previous selection must not clear the ROI already
+    // loaded for the new camera/model.
+    if (scriptId !== store.selectedScriptId || camera !== store.selectedCamera || projectId !== store.projectId || orgId !== store.activeOrgId) return
     previewRois.value = []
   }
 }
@@ -239,6 +250,8 @@ const streamGaveUp = ref(false)
 let streamRetryTimer: number | null = null
 let firstFrameTimer: number | null = null
 let streamHandlingError = false
+let streamProbeController: AbortController | null = null
+const previewImage = ref<HTMLImageElement | null>(null)
 
 function clearStreamTimers(): void {
   if (streamRetryTimer !== null) { window.clearTimeout(streamRetryTimer); streamRetryTimer = null }
@@ -280,6 +293,8 @@ function restartStream(): void {
 function stopStreamRecovery(): void {
   clearStreamTimers()
   streamHandlingError = false
+  streamProbeController?.abort()
+  streamProbeController = null
 }
 
 async function onPreviewFrameError(): Promise<void> {
@@ -292,7 +307,11 @@ async function onPreviewFrameError(): Promise<void> {
   previewLog('img stream error; probing', {
     camera: store.selectedCamera, script: store.selectedScriptId, epoch, url,
   })
-  const probe = url ? await probeStream(url) : { ok: false, status: 0, message: 'No AI model selected.' }
+  streamProbeController?.abort()
+  const probeController = new AbortController()
+  streamProbeController = probeController
+  const probe = url ? await probeStream(url, 8000, probeController.signal) : { ok: false, status: 0, message: 'No AI model selected.' }
+  if (streamProbeController === probeController) streamProbeController = null
   previewLog('stream probe result', { epoch, probe })
   // User switched camera/model or stopped preview while probing: discard.
   if (!previewing.value || epoch !== streamEpoch.value) { streamHandlingError = false; return }
@@ -331,6 +350,27 @@ function retryStreamNow(): void {
   if (previewing.value) restartStream()
 }
 
+/** Stop the current preview session and invalidate all stale stream callbacks. */
+function stopPreview(reason: string): void {
+  previewLog('preview stopping', {
+    reason,
+    camera: store.selectedCamera,
+    script: store.selectedScriptId,
+    epoch: streamEpoch.value,
+  })
+  previewing.value = false
+  previewImage.value?.removeAttribute('src')
+  store.previewPaused = false
+  stopStreamRecovery()
+  // Any in-flight probe/retry captures the old epoch and must be discarded.
+  streamEpoch.value += 1
+  streamHasFrame.value = false
+  streamConnectionError.value = false
+  streamGaveUp.value = false
+  streamAttempt.value = 0
+  streamErrorMessage.value = ''
+}
+
 const streamStatusText = computed(() => {
   if (streamGaveUp.value) return `Unable to load the stream. ${streamErrorMessage.value}`
   if (streamConnectionError.value) {
@@ -362,7 +402,14 @@ function togglePreview(): void {
     previewLog('preview refused: worker is not running')
     return
   }
-  previewing.value = !previewing.value
+  if (previewing.value) {
+    stopPreview('user')
+    return
+  }
+  // A new Preview always starts a live MJPEG session, even if the previous
+  // session had been paused on a snapshot.
+  store.previewPaused = false
+  previewing.value = true
   previewLog('preview state changed', {
     active: previewing.value,
     sessionStart: previewing.value ? new Date().toISOString() : null,
@@ -428,11 +475,10 @@ async function pollTickInternal(): Promise<void> {
     // window. Historical rows remain available through the History dialog.
     listHistoryEvents({ scriptId, cameraId, start, limit: MONITOR_EVENT_LIMIT }).then(async rows => {
       if (session !== previewStart) return
-      monitorEvents.value = rows.map(alertToEvent).filter(event =>
-        // The backend already filters by canonical camera_id. Do not compare
-        // projected display names here: legacy camera rows may expose a name
-        // or UUID and valid events would otherwise disappear.
-        (event.timestamp ?? 0) >= session.getTime())
+      // The backend already applies the exact script/camera/session filter.
+      // Do not parse and filter timestamps a second time here: legacy event
+      // formats can be valid server-side but become NaN in the browser.
+      monitorEvents.value = rows.map(alertToEvent)
       previewLog('realtime events loaded', {
         camera, cameraId, scriptId, sessionStart: start,
         returned: rows.length,
@@ -627,8 +673,8 @@ const crossLineHint = computed(() => {
   return crossed === 0 && live.roi_people.session > 0
 })
 
-watch([() => store.selectedCamera, () => store.selectedScriptId, () => store.activeOrgId, () => store.activeProjectName], () => {
-  previewing.value = false
+watch([() => store.selectedCamera, () => store.selectedScriptId, () => store.activeOrgId, () => store.projectId], () => {
+  stopPreview('selection changed')
   modelError.value = ''
   if (store.activeTab === 'demo' && !selectionBusy.value && selectedInstance.value?.enabled) void refreshSelectedScriptRun()
 })
@@ -639,7 +685,7 @@ watch([() => store.selectedCamera, () => store.selectedScriptId], () => void loa
 // 运行状态与统计保持一致：worker 在别处（本页 Preview 或 AI model 页 Run）
 // 启动/停止后，本页自动跟随，无需刷新页面。轮询本身一直运行（见 pollTick）。
 watch(isRunning, (running) => {
-  if (!running) previewing.value = false
+  if (!running) stopPreview('worker stopped')
 })
 
 function togglePause(): void {
@@ -693,7 +739,7 @@ onBeforeUnmount(() => {
   // 只停止轮询：worker 继续运行，回到本页后预览会自动恢复（与用户的
   // 「没有手动 Stop 就一直保持 running」预期一致）。
   stopPolling()
-  stopStreamRecovery()
+  stopPreview('component unmounted')
 })
 </script>
 
@@ -728,11 +774,11 @@ onBeforeUnmount(() => {
       </div>
       <div class="field">
         <label for="live-model">3 · Select AI model</label>
-        <select id="live-model" v-model="store.selectedScriptId" :disabled="modelBusy || !availableScripts.length" :title="selectedScript.name" aria-describedby="live-selection-hint">
+        <select id="live-model" v-model="store.selectedScriptId" :disabled="modelBusy || !selectableScripts.length" :title="selectedScript.name" aria-describedby="live-selection-hint">
           <option v-if="selectionBusy" :value="store.selectedScriptId">Loading AI models...</option>
           <option v-else-if="selectionError" value="">Unable to load AI models</option>
-          <option v-else-if="!availableScripts.length" value="">No AI models available</option>
-          <option v-for="s in availableScripts" :key="s.id" :value="s.id">
+          <option v-else-if="!selectableScripts.length" value="">No AI models available</option>
+          <option v-for="s in selectableScripts" :key="s.id" :value="s.id">
             {{ s.name }} · {{ modelStatus(s.id) }}
           </option>
         </select>
@@ -742,11 +788,11 @@ onBeforeUnmount(() => {
         <span v-else-if="selectionError" class="field-hint">Unable to load camera or AI model lists: {{ selectionError }}</span>
         <span v-else-if="!displayCameras.length" class="field-hint">No cameras available.</span>
         <span v-else-if="modelError" class="field-hint" role="alert">{{ modelError }}</span>
-        <span v-else-if="!availableScripts.length" class="field-hint">No AI models available.</span>
+        <span v-else-if="!selectableScripts.length" class="field-hint">No AI models available.</span>
         <span v-else-if="!isRunning" class="subtitle">{{ modelStatus(store.selectedScriptId) }} · {{ store.selectedCamera }}</span>
       </div>
       <div class="stream-state">
-        <button v-if="availableScripts.length && !isRunning" class="btn primary" :disabled="modelBusy" @click="prepareModel">
+        <button v-if="selectableScripts.length && !isRunning" class="btn primary" :disabled="modelBusy" @click="prepareModel">
           {{ modelBusy ? 'Working…' : !selectedInstance ? 'Assign' : !selectedInstance.enabled ? 'Enable' : 'Run' }}
         </button>
         <button
@@ -774,6 +820,7 @@ onBeforeUnmount(() => {
         <div class="video">
           <div v-if="previewing" class="video-stage">
             <img
+              ref="previewImage"
               :src="currentStreamUrl"
               alt="Live detection stream"
               class="video-frame"

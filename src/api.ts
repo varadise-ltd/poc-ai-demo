@@ -732,6 +732,7 @@ export async function queryDashboard(
 
 export const portEventLabels: Record<string, string> = {
   LOAD: 'Loading', DISCHARGE: 'Unloading', IDLE: 'Idle gap', HATCH: 'Hatch',
+  LOADED_PROXY: 'Loaded (proxy)',
   PICK_UP: 'Pick-up', LANDING: 'Landing', HATCH_END: 'Hatch end',
   IN_EMPTY: 'In · Empty', IN_LOADED: 'In · Loaded', IN: 'In', LOADED: 'Loaded', OUT: 'Out',
 }
@@ -1969,8 +1970,12 @@ export interface StreamProbeResult {
  * same URL with fetch (with tenant headers), reads only the response headers
  * (or the error body), then aborts so the MJPEG connection is not left open.
  */
-export async function probeStream(url: string, timeoutMs = 8000): Promise<StreamProbeResult> {
+export async function probeStream(url: string, timeoutMs = 8000, signal?: AbortSignal): Promise<StreamProbeResult> {
   const controller = new AbortController()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', () => controller.abort(), { once: true })
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await request(url, { signal: controller.signal, cache: 'no-store' })
